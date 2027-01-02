@@ -62,6 +62,33 @@ def test_cache_key_follows_symlinked_stdlib_subdirs_and_handles_cycles(
     assert key2 != key1
 
 
+def test_cache_key_changes_when_retargeting_symlink_between_visited_dirs(
+    tmp_path: Path,
+) -> None:
+    home = _make_fake_toolchain(tmp_path)
+    rattle_bin = home / "build" / "rattle"
+    core_src = home / "library" / "core" / "src"
+
+    mod_a = core_src / "mod_a"
+    mod_b = core_src / "mod_b"
+    mod_a.mkdir()
+    mod_b.mkdir()
+    (mod_a / "a.rt").write_text("pub fn a() -> u64 { 1 }\n", encoding="utf-8")
+    (mod_b / "b.rt").write_text("pub fn b() -> u64 { 2 }\n", encoding="utf-8")
+    (mod_a / "loop_b").symlink_to(mod_b, target_is_directory=True)
+    (mod_b / "loop_a").symlink_to(mod_a, target_is_directory=True)
+
+    active = core_src / "z_active"
+    active.symlink_to(mod_a, target_is_directory=True)
+    key_a = compute_stdlib_cache_key(home, rattle_bin)
+
+    active.unlink()
+    active.symlink_to(mod_b, target_is_directory=True)
+    key_b = compute_stdlib_cache_key(home, rattle_bin)
+
+    assert key_b != key_a
+
+
 def test_clean_build_cache_refuses_symlink_and_non_dir_stdlib(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -180,6 +207,53 @@ def test_ensure_stdlib_artifacts_refuses_non_empty_unmarked_entry(
     assert precious.is_file()
 
 
+def test_ensure_stdlib_artifacts_recovers_after_crash_before_marker_rename(
+    tmp_path: Path,
+) -> None:
+    home = _make_fake_toolchain(tmp_path)
+    build_cache = tmp_path / "build-cache"
+    env = _make_env(home, build_cache)
+
+    crash_script = """\
+import os, pathlib, sys
+import rtest.cache as cache
+from rtest.toolchain_env import ToolchainEnv
+
+real_replace = cache.os.replace
+
+
+def crash_on_marker(src, dst):
+    if pathlib.Path(dst).name == ".rtest-stdlib-cache":
+        os._exit(99)
+    return real_replace(src, dst)
+
+
+cache.os.replace = crash_on_marker
+home = pathlib.Path(sys.argv[1])
+env = ToolchainEnv(
+    rattle_home=home,
+    rattle_bin=home / "build" / "rattle",
+    wasm_dir=None,
+    node_bin=None,
+    build_cache_dir=pathlib.Path(sys.argv[2]),
+)
+with cache.ensure_stdlib_artifacts(env, tier="interface"):
+    pass
+"""
+    crash_proc = subprocess.run(
+        [sys.executable, "-c", crash_script, str(home), str(build_cache)],
+        cwd=str(_REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert crash_proc.returncode == 99, crash_proc.stderr + crash_proc.stdout
+
+    with ensure_stdlib_artifacts(env, tier="interface") as stdlib:
+        assert stdlib.interfaces["std"].is_file()
+    assert clean_build_cache(build_cache) is True
+
+
 def test_clean_build_cache_nonexistent_or_foreign_stdlib_does_not_create_locks(
     tmp_path: Path,
 ) -> None:
@@ -272,7 +346,7 @@ def test_cli_interpret_run_holds_cache_lock_against_concurrent_clean(
     _release = pathlib.Path({str(release_flag)!r})
     if not _ready.exists():
         _ready.write_text("ready", encoding="utf-8")
-    _deadline = _time.monotonic() + 5.0
+    _deadline = _time.monotonic() + 30.0
     while not _release.exists() and _time.monotonic() < _deadline:
         _time.sleep(0.02)
     for _tok in args[1:]:
@@ -344,6 +418,9 @@ def test_cli_interpret_run_holds_cache_lock_against_concurrent_clean(
             time.sleep(0.01)
         assert clean_ready.exists(), "cache clean process did not reach entry point"
         time.sleep(0.25)
+        assert run_proc.poll() is None, (
+            "interpret run exited before lock contention check"
+        )
         assert clean_proc.poll() is None, (
             "cache clean proceeded while interpret run was active"
         )
