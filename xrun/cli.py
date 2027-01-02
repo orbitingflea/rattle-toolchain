@@ -399,10 +399,21 @@ def _cmd_run(
                 else res.stderr.encode("utf-8")
             )
             prefix = "\n" if stderr_bytes and not stderr_bytes.endswith(b"\n") else ""
-            print(
-                f"{prefix}rattle-xrun [{res.backend}] {res.kind}: {res.detail}",
-                file=sys.stderr,
-            )
+            if (
+                res.kind == "error"
+                and res.stderr.strip()
+                and res.detail == res.stderr.strip()
+            ):
+                suffix = f" (exit {res.exit_code})" if res.exit_code is not None else ""
+                print(
+                    f"{prefix}rattle-xrun [{res.backend}] error{suffix}",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"{prefix}rattle-xrun [{res.backend}] {res.kind}: {res.detail}",
+                    file=sys.stderr,
+                )
 
     if res.kind == "ok":
         return 0
