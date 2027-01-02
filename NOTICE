@@ -2,7 +2,21 @@ This repository distributes release archives built from upstream open-source pro
 
 1. Rattle (https://github.com/anthropics/rattle)
    Commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
-   License: Apache License 2.0 (see LICENSES/Apache-2.0.txt and LICENSES/NOTICE-rattle.txt)
+   License: Apache License 2.0 (see LICENSES/Apache-2.0.txt)
+
+   Upstream NOTICE (LICENSES/NOTICE-rattle-root.txt):
+   Rattle
+   Copyright 2026 Anthropic PBC
+
+   This product includes software developed at Anthropic PBC.
+
+   Third-party notices:
+   - LICENSES/NOTICE-rattle.txt (upstream rattle/NOTICE)
+   - LICENSES/NOTICE-antt.md (upstream antt/NOTICE.md)
+   - LICENSES/NOTICE-antt-mathlib.md (upstream antt/mathlib/NOTICE.md)
+   - LICENSES/NOTICE-x86.txt (upstream x86-model/x86/NOTICE)
+   - LICENSES/NOTICE-x86-user.txt (upstream x86-model/x86-user/NOTICE)
+   - LICENSES/NOTICE-x86-run.txt (upstream x86-model/x86-run/NOTICE)
 
 2. ygg-rattle-wasm (https://github.com/mozabes/ygg-rattle-wasm)
    Commit: 4e50ba7c34d15c802cc1a7778440138b715a2aab
