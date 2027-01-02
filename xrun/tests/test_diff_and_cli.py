@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from xrun import stdlib as xrun_stdlib
 from xrun.cli import main
 from xrun.diff import (
     compare_results,
@@ -340,6 +341,104 @@ def test_json_results_preserve_raw_binary_bytes(
     payload = json.loads(capsys.readouterr().out)
     assert base64.b64decode(payload["stdout_base64"]) == b"\xff\xfe\r\n"
     assert base64.b64decode(payload["stderr_base64"]) == b"\x80\x81"
+
+
+def test_cli_diff_multi_seed_reuses_stdlib_key_and_user_mirs(
+    fake_toolchain,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    log_file = tmp_path / "rattle.log"
+    monkeypatch.setenv("FAKE_RATTLE_LOG", str(log_file))
+
+    key_calls = 0
+    real_compute_key = xrun_stdlib.compute_stdlib_cache_key
+
+    def _counting_compute_key(*args, **kwargs):
+        nonlocal key_calls
+        key_calls += 1
+        return real_compute_key(*args, **kwargs)
+
+    monkeypatch.setattr(xrun_stdlib, "compute_stdlib_cache_key", _counting_compute_key)
+
+    util = tmp_path / "util.rt"
+    util.write_text("pub fn helper() -> i32 { 1 }\n", encoding="utf-8")
+    app = tmp_path / "app.rt"
+    app.write_text(
+        "//@stdout=ok\n//@interp-seed-2-stdout=diverged\n",
+        encoding="utf-8",
+    )
+
+    base_flags = [
+        "--rattle-home",
+        str(fake_toolchain.rattle_home),
+        "--cache-dir",
+        str(fake_toolchain.cache_dir),
+    ]
+    rc = main(
+        [
+            *base_flags,
+            "diff",
+            "--backends",
+            "interpret",
+            "--seeds",
+            "0,1,2,3",
+            "--dep",
+            f"util={util}",
+            str(app),
+            "--json",
+        ]
+    )
+    assert rc == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["passed"] is False
+    assert [r["backend"] for r in payload["results"]] == [
+        "interpret(seed=0)",
+        "interpret(seed=1)",
+        "interpret(seed=2)",
+        "interpret(seed=3)",
+    ]
+    assert [r["stdout"] for r in payload["results"]] == [
+        "ok\n",
+        "ok\n",
+        "diverged\n",
+        "ok\n",
+    ]
+    assert [d["kind"] for d in payload["discrepancies"]] == ["stdout_mismatch"]
+
+    assert key_calls == 1
+    logged = log_file.read_text(encoding="utf-8").splitlines()
+    assert logged.count("interface:util") == 1
+    assert logged.count("mir:util") == 1
+    assert logged.count("mir:app") == 1
+    assert logged.count("interpret:app") == 4
+
+    log_file.unlink()
+    key_calls = 0
+    bad = tmp_path / "bad_multi.rt"
+    bad.write_text("//@compile-error\n", encoding="utf-8")
+    rc_bad = main(
+        [
+            *base_flags,
+            "diff",
+            "--backends",
+            "interpret",
+            "--seeds",
+            "0,1,2",
+            str(bad),
+            "--json",
+        ]
+    )
+    assert rc_bad == 1
+    bad_payload = json.loads(capsys.readouterr().out)
+    assert bad_payload["passed"] is False
+    assert len(bad_payload["results"]) == 3
+    assert all(r["kind"] == "compile_error" for r in bad_payload["results"])
+    assert key_calls == 1
+    bad_logged = log_file.read_text(encoding="utf-8").splitlines()
+    assert bad_logged.count("mir:bad_multi") == 1
+    assert bad_logged.count("interpret:bad_multi") == 0
 
 
 def test_live_end_to_end_when_real_toolchain_present(
