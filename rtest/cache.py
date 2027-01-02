@@ -90,7 +90,7 @@ def _collect_source_files(src_dir: Path) -> list[Path]:
     if not src_dir.is_dir():
         return files
     root_stat = os.stat(src_dir)
-    visited: set[tuple[int, int]] = {(root_stat.st_dev, root_stat.st_ino)}
+    ancestors: set[tuple[int, int]] = {(root_stat.st_dev, root_stat.st_ino)}
 
     def _walk(directory: Path) -> None:
         with os.scandir(directory) as entries:
@@ -105,10 +105,13 @@ def _collect_source_files(src_dir: Path) -> list[Path]:
                 raise
             if stat.S_ISDIR(st.st_mode):
                 dir_id = (st.st_dev, st.st_ino)
-                if dir_id in visited:
+                if dir_id in ancestors:
                     continue
-                visited.add(dir_id)
-                _walk(entry_path)
+                ancestors.add(dir_id)
+                try:
+                    _walk(entry_path)
+                finally:
+                    ancestors.remove(dir_id)
             elif stat.S_ISREG(st.st_mode) and entry_path.suffix in _SOURCE_SUFFIXES:
                 files.append(entry_path)
 
@@ -295,12 +298,12 @@ def _populate_stdlib_artifacts(
         raise RTestError(
             f"Refusing to use non-empty cache entry without valid marker: {cache_root}"
         )
-    cache_root.mkdir(exist_ok=True)
     marker = cache_root / _CACHE_ENTRY_MARKER
     if not _has_valid_marker(cache_root):
-        tmp_marker = _tmp_sibling(marker)
+        tmp_marker = _tmp_sibling(stdlib_dir / f"{key}.marker")
         try:
             tmp_marker.write_bytes(_CACHE_ENTRY_MARKER_CONTENT)
+            cache_root.mkdir(exist_ok=True)
             os.replace(tmp_marker, marker)
         except BaseException:
             tmp_marker.unlink(missing_ok=True)
