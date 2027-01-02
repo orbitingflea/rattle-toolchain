@@ -10,7 +10,8 @@ from pathlib import Path
 
 import pytest
 
-from rtest.cache import compute_stdlib_cache_key
+from rtest.builder import _dep_iface_args
+from rtest.cache import StdlibArtifacts, compute_stdlib_cache_key
 from rtest.cli import main
 from rtest.graph import (
     parse_dep_spec,
@@ -203,6 +204,77 @@ def test_sort_user_deps_topo_and_cycles(tmp_path: Path) -> None:
     assert parse_env_specs(["FOO=bar", "X=1=2"]) == (("FOO", "bar"), ("X", "1=2"))
     with pytest.raises(RTestError):
         parse_env_specs(["NO_EQUALS"])
+
+
+def test_dep_iface_args_expands_transitive_stdlib_deps_when_no_std(
+    tmp_path: Path,
+) -> None:
+    stdlib = StdlibArtifacts(
+        cache_key="0" * 32,
+        cache_root=tmp_path,
+        interfaces={name: tmp_path / f"{name}.rti" for name in STDLIB_NAMES},
+        codegen_interfaces={name: tmp_path / f"{name}.rtc" for name in STDLIB_NAMES},
+        exports={},
+        objects={},
+        mirs={},
+    )
+    user_ifaces = {"helper": (tmp_path / "helper.rti", tmp_path / "helper.rtc")}
+
+    def _iface_names(args: list[str]) -> list[str]:
+        return [
+            Path(args[i + 1]).stem
+            for i in range(0, len(args), 2)
+            if args[i] == "--interface"
+        ]
+
+    alloc_names = _iface_names(
+        _dep_iface_args(
+            stdlib,
+            dep_names=("helper",),
+            user_ifaces=user_ifaces,
+            user_dep_graph={"helper": ("alloc",)},
+            include_std=False,
+        )
+    )
+    assert alloc_names == ["core", "global", "alloc", "helper"]
+
+    heap_names = _iface_names(
+        _dep_iface_args(
+            stdlib,
+            dep_names=("helper",),
+            user_ifaces=user_ifaces,
+            user_dep_graph={"helper": ("heap",)},
+            include_std=False,
+        )
+    )
+    assert heap_names == ["core", "os", "access", "heap", "helper"]
+
+    direct_alloc_names = _iface_names(
+        _dep_iface_args(
+            stdlib,
+            dep_names=("alloc",),
+            user_ifaces={},
+            user_dep_graph={},
+            include_std=False,
+        )
+    )
+    assert direct_alloc_names == ["core", "global", "alloc"]
+
+    std_names = _iface_names(
+        _dep_iface_args(
+            stdlib,
+            dep_names=("helper",),
+            user_ifaces=user_ifaces,
+            user_dep_graph={"helper": ("std",)},
+            include_std=False,
+        )
+    )
+    assert set(std_names) == set(STDLIB_NAMES) | {"helper"}
+    assert std_names[-1] == "helper"
+    assert std_names.index("os") < std_names.index("access") < std_names.index("heap")
+    assert std_names.index("global") < std_names.index("alloc")
+    assert std_names.index("heap") < std_names.index("std")
+    assert std_names.index("alloc") < std_names.index("std")
 
 
 def test_filter_test_cases() -> None:
