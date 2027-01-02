@@ -279,6 +279,88 @@ def test_build_clears_stale_axioms_handles_run_timeout_and_passes_interface_flag
     assert "nonexistent-release-tag" in capsys.readouterr().err
 
 
+def test_warm_stdlib_cache_reused_by_core_and_alloc_runs(
+    synthetic_env: SyntheticProveFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fx = synthetic_env
+    base = _base_env_flags(fx)
+
+    assert main(["warm", *base, "--stdlib", "std", "--json"]) == 0
+    capsys.readouterr()
+
+    def _stdlib_interface_crates() -> list[str]:
+        crates: list[str] = []
+        for call in read_invocations(fx.invocations_log):
+            if call["step"] != "interface":
+                continue
+            args = call["args"]
+            assert isinstance(args, list)
+            crate = args[args.index("--crate-name") + 1]
+            if crate in {"core", "os", "access", "heap", "global", "alloc", "std"}:
+                crates.append(crate)
+        return crates
+
+    assert _stdlib_interface_crates() == [
+        "core",
+        "os",
+        "access",
+        "heap",
+        "global",
+        "alloc",
+        "std",
+    ]
+
+    assert main(["check", *base, str(fx.mathlib_dir), "--json"]) == 0
+    capsys.readouterr()
+    assert len(_stdlib_interface_crates()) == 7
+
+    alloc_dir = fx.root / "crates" / "alloc_lib"
+    (alloc_dir / "src").mkdir(parents=True)
+    (alloc_dir / "proofs").mkdir(parents=True)
+    (alloc_dir / "src" / "lib.rt").write_text(
+        "use alloc::vec::Vec;\npub fn make() -> Vec<u8> { Vec::new() }\n",
+        encoding="utf-8",
+    )
+    (alloc_dir / "proofs" / "Lib.antt").write_text(
+        "mod proofs where\n", encoding="utf-8"
+    )
+
+    assert main(["check", *base, str(alloc_dir), "--json"]) == 0
+    capsys.readouterr()
+    assert len(_stdlib_interface_crates()) == 7
+
+    ifaces_dirs = list((fx.cache_dir / "prove").glob("*/stdlib-ifaces/*"))
+    assert len(ifaces_dirs) == 1
+
+    fresh_cache = fx.root / "fresh-cache"
+    fresh_base = [
+        "--rattle-home",
+        str(fx.rattle_home),
+        "--checked-dir",
+        str(fx.checked_dir),
+        "--rattle-src",
+        str(fx.rattle_src),
+        "--cache-dir",
+        str(fresh_cache),
+    ]
+    before_fresh = len(_stdlib_interface_crates())
+    assert main(["check", *fresh_base, str(fx.mathlib_dir), "--json"]) == 0
+    capsys.readouterr()
+    assert _stdlib_interface_crates()[before_fresh:] == ["core"]
+
+    assert main(["warm", *fresh_base, "--stdlib", "std", "--json"]) == 0
+    capsys.readouterr()
+    assert _stdlib_interface_crates()[before_fresh:] == [
+        "core",
+        "os",
+        "access",
+        "heap",
+        "global",
+        "alloc",
+        "std",
+    ]
+
+
 def test_bin_entrypoint_executes_directly(synthetic_env: SyntheticProveFixture) -> None:
     bin_path = default_repo_root() / "bin" / "rattle-prove"
     proc = subprocess.run(
