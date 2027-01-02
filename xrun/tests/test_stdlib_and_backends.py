@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from xrun.cli import main
 from xrun.env import ToolchainError
 from xrun.graph import CrateOptions, CrateSpec, resolve_crate_graph
 from xrun.models import classify_process_exit, parse_interpreter_outcome
@@ -319,6 +320,12 @@ export function createPool(module, { onEnd }) {
       else if (mode === "threaded-runtime-trap") {
         onEnd({ error: "RuntimeError: divide by zero\n    at wasm://wasm/0:1:1" });
       }
+      else if (mode === "threaded-stack-range-error") {
+        onEnd({ error: "RangeError: Maximum call stack size exceeded\n    at wasm://wasm/0:1:1" });
+      }
+      else if (mode === "threaded-host-range-error") {
+        onEnd({ error: "RangeError: invalid buffer length\n    at host.js:1:1" });
+      }
       else onEnd({ status: 0 });
     },
   };
@@ -361,7 +368,10 @@ globalThis.WebAssembly = {
             throw new RangeError("invalid buffer length");
           }
           if (mode === "nan-status") return Number.NaN;
-          if (mode === "crash") throw new Error("unexpected host failure");
+          if (mode === "crash") {
+            process.stderr.write("program stderr before crash\n");
+            throw new Error("unexpected host failure");
+          }
           return Number(d["wasm-exit"] ?? d["exit"] ?? "0");
         },
       };
@@ -383,6 +393,7 @@ globalThis.WebAssembly = {
         ("threaded-abort", "abort", 132),
         ("threaded-trap", "trap", 133),
         ("threaded-runtime-trap", "trap", 133),
+        ("threaded-stack-range-error", "trap", 133),
     ]
     for mode, expected_kind, expected_code in cases:
         prog = tmp_path / f"structured_{mode.replace('-', '_')}.rt"
@@ -394,6 +405,7 @@ globalThis.WebAssembly = {
     for mode, expected_err in (
         ("crash", "unexpected host failure"),
         ("host-range-error", "invalid buffer length"),
+        ("threaded-host-range-error", "invalid buffer length"),
         ("nan-status", "invalid wasm exit status"),
     ):
         err_prog = tmp_path / f"structured_{mode.replace('-', '_')}.rt"
@@ -401,3 +413,99 @@ globalThis.WebAssembly = {
         err_res = run_wasm(fake_toolchain, resolve_crate_graph(err_prog))
         assert err_res.kind == "error", f"{mode}: {err_res}"
         assert expected_err in err_res.detail
+        if mode == "crash":
+            assert err_res.stderr == "program stderr before crash\n"
+            assert "program stderr before crash" not in err_res.detail
+
+
+def test_wasm_falls_back_to_run_when_structured_exports_missing(
+    fake_toolchain, tmp_path: Path
+) -> None:
+    host_dir = fake_toolchain.wasm_dir / "host"
+    for name in (
+        "host.js",
+        "kernel.js",
+        "node-network.js",
+        "threads.js",
+        "node-thread.js",
+    ):
+        (host_dir / name).write_text(
+            "export const placeholder = 1;\n", encoding="utf-8"
+        )
+
+    prog = tmp_path / "fallback.rt"
+    prog.write_text("//@stdout=fallback-ok\n", encoding="utf-8")
+    graph = resolve_crate_graph(prog)
+
+    res_no_write_all = run_wasm(fake_toolchain, graph)
+    assert res_no_write_all.kind == "ok"
+    assert res_no_write_all.stdout == "fallback-ok\n"
+
+    orig_node = (host_dir / "node.js").read_text(encoding="utf-8")
+    (host_dir / "node.js").write_text(
+        orig_node + "\nexport function writeAll() {}\n", encoding="utf-8"
+    )
+    res_missing_internals = run_wasm(fake_toolchain, graph)
+    assert res_missing_internals.kind == "ok"
+    assert res_missing_internals.stdout == "fallback-ok\n"
+
+
+def test_cli_run_wasm_host_error_does_not_duplicate_stderr(
+    fake_toolchain, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    host_dir = fake_toolchain.wasm_dir / "host"
+    (host_dir / "node.js").write_text(
+        r"""
+export async function run(bytes) {
+  const directives = JSON.parse(Buffer.from(bytes).toString("utf8"));
+  process.stderr.write("prog-err-line\n");
+  if (directives["host-fail"] === "throw") {
+    setInterval(() => {}, 10000);
+    throw new Error("boom host exception");
+  }
+  if (directives["host-fail"] === "exit2") {
+    process.stderr.write("raw host crash\n");
+    process.exit(2);
+  }
+  return 0;
+}
+""",
+        encoding="utf-8",
+    )
+    base_flags = [
+        "--rattle-home",
+        str(fake_toolchain.rattle_home),
+        "--wasm-dir",
+        str(fake_toolchain.wasm_dir),
+        "--cache-dir",
+        str(fake_toolchain.cache_dir),
+    ]
+
+    throw_prog = tmp_path / "throw_fail.rt"
+    throw_prog.write_text("//@host-fail=throw\n", encoding="utf-8")
+    assert (
+        main(
+            [
+                *base_flags,
+                "run",
+                "--backend",
+                "wasm",
+                "--timeout",
+                "2",
+                str(throw_prog),
+            ]
+        )
+        == 1
+    )
+    throw_err = capsys.readouterr().err
+    assert throw_err.count("prog-err-line") == 1
+    assert throw_err.count("boom host exception") == 1
+    assert "host/node.js" in throw_err
+
+    exit2_prog = tmp_path / "exit2_fail.rt"
+    exit2_prog.write_text("//@host-fail=exit2\n", encoding="utf-8")
+    assert main([*base_flags, "run", "--backend", "wasm", str(exit2_prog)]) == 2
+    exit2_err = capsys.readouterr().err
+    assert exit2_err.count("prog-err-line") == 1
+    assert exit2_err.count("raw host crash") == 1
+    assert "rattle-xrun [wasm] error (exit 2)" in exit2_err

@@ -33,9 +33,20 @@ const patiently = (act) => {
 };
 
 function formatOutcome(end) {
+  if (!end || typeof end !== "object") {
+    return {
+      kind: "error",
+      exit_code: 1,
+      detail: "wasm execution failed",
+    };
+  }
   if ("status" in end) {
     if (typeof end.status !== "number" || !Number.isInteger(end.status)) {
-      throw new Error(`invalid wasm exit status: ${String(end.status)}`);
+      return {
+        kind: "error",
+        exit_code: 1,
+        detail: `invalid wasm exit status: ${String(end.status)}`,
+      };
     }
     const code = end.status & 0xff;
     return {
@@ -60,7 +71,7 @@ function formatOutcome(end) {
     };
   }
   if (typeof end.error === "string") {
-    const firstLine = end.error.split("\n", 1)[0];
+    const firstLine = end.error.split(/\r?\n/, 1)[0];
     if (/^RuntimeError(?::|$)/.test(firstLine)) {
       const text = firstLine.replace(/^RuntimeError(?::\s*)?/, "");
       return {
@@ -71,19 +82,74 @@ function formatOutcome(end) {
           : "overflowed/trapped (133)",
       };
     }
+    if (/^RangeError:\s*Maximum call stack size exceeded\b/.test(firstLine)) {
+      const text = firstLine.replace(/^RangeError:\s*/, "");
+      return {
+        kind: "trap",
+        exit_code: 133,
+        detail: `overflowed/trapped (133): ${text}`,
+      };
+    }
   }
-  throw new Error(end.error ?? "wasm execution failed");
+  return {
+    kind: "error",
+    exit_code: 1,
+    detail: end.error ?? "wasm execution failed",
+  };
 }
 
-async function runStructured() {
-  const [{ writeAll }, hostMod, kernelMod, netMod, threadsMod] =
-    await Promise.all([
-      import(hostNodeUrl.href),
+async function loadStructuredHost(nodeMod) {
+  if (
+    typeof nodeMod.writeAll !== "function" ||
+    !STRUCTURED_HOST_FILES.every((name) => existsSync(join(hostDir, name)))
+  ) {
+    return null;
+  }
+  let hostMod, kernelMod, netMod, threadsMod;
+  try {
+    [hostMod, kernelMod, netMod, threadsMod] = await Promise.all([
       import(pathToFileURL(join(hostDir, "host.js")).href),
       import(pathToFileURL(join(hostDir, "kernel.js")).href),
       import(pathToFileURL(join(hostDir, "node-network.js")).href),
       import(pathToFileURL(join(hostDir, "threads.js")).href),
     ]);
+  } catch (error) {
+    if (typeof nodeMod.run === "function") return null;
+    throw error;
+  }
+  const requiredFns = [
+    hostMod.Abort,
+    hostMod.createHost,
+    hostMod.Exit,
+    hostMod.giveInputs,
+    hostMod.notesOf,
+    kernelMod.createKernel,
+    netMod.nodeNetwork,
+    threadsMod.createPool,
+    threadsMod.endOf,
+  ];
+  if (
+    requiredFns.some((fn) => typeof fn !== "function") ||
+    kernelMod.WAITS === undefined
+  ) {
+    return null;
+  }
+  return {
+    writeAll: nodeMod.writeAll,
+    hostMod,
+    kernelMod,
+    netMod,
+    threadsMod,
+  };
+}
+
+async function runStructured({
+  writeAll,
+  hostMod,
+  kernelMod,
+  netMod,
+  threadsMod,
+}) {
   const { Abort, createHost, Exit, giveInputs, notesOf } = hostMod;
   const { createKernel, WAITS } = kernelMod;
   const { nodeNetwork } = netMod;
@@ -190,16 +256,27 @@ async function runStructured() {
   }
 }
 
-const hasStructuredHost = STRUCTURED_HOST_FILES.every((name) =>
-  existsSync(join(hostDir, name)),
-);
-
-let end;
-if (hasStructuredHost) {
-  end = await runStructured();
-} else {
-  const { run } = await import(hostNodeUrl.href);
-  end = { status: await run(bytes, { args }) };
+try {
+  const nodeMod = await import(hostNodeUrl.href);
+  const structured = await loadStructuredHost(nodeMod);
+  let end;
+  if (structured !== null) {
+    end = await runStructured(structured);
+  } else if (typeof nodeMod.run === "function") {
+    end = { status: await nodeMod.run(bytes, { args }) };
+  } else {
+    throw new Error(
+      `wasm host ${hostNodePath} exports neither structured host hooks nor run()`,
+    );
+  }
+  writeFileSync(outcomePath, JSON.stringify(formatOutcome(end)), "utf8");
+} catch (error) {
+  const detail =
+    error instanceof Error && error.stack ? error.stack : String(error);
+  writeFileSync(
+    outcomePath,
+    JSON.stringify({ kind: "error", exit_code: 1, detail }),
+    "utf8",
+  );
+  process.exit(0);
 }
-
-writeFileSync(outcomePath, JSON.stringify(formatOutcome(end)), "utf8");

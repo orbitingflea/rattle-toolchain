@@ -40,6 +40,7 @@ _WASM_OUTCOME_KINDS: dict[str, OutcomeKind] = {
     "exit": "exit",
     "abort": "abort",
     "trap": "trap",
+    "error": "error",
 }
 
 
