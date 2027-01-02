@@ -3,6 +3,7 @@ import { availableParallelism } from "node:os";
 import { dirname, join } from "node:path";
 import { isatty } from "node:tty";
 import { pathToFileURL } from "node:url";
+import { isNativeError } from "node:util/types";
 import { Worker } from "node:worker_threads";
 
 const [hostNodePath, wasmPath, argvJson, outcomePath] = process.argv.slice(2);
@@ -31,6 +32,36 @@ const patiently = (act) => {
     }
   }
 };
+
+function formatErrorDetail(error) {
+  if (typeof error === "string") return error;
+  if (error instanceof Error || isNativeError(error)) {
+    return error.stack || String(error);
+  }
+  return String(error);
+}
+
+function flushStream(stream) {
+  return new Promise((resolve) => {
+    if (
+      !stream ||
+      stream.destroyed ||
+      stream.writableEnded ||
+      stream.writableErrored
+    ) {
+      resolve();
+      return;
+    }
+    const done = () => {
+      stream.off("error", done);
+      stream.off("close", done);
+      resolve();
+    };
+    stream.once("error", done);
+    stream.once("close", done);
+    stream.write("", done);
+  });
+}
 
 function formatOutcome(end) {
   if (!end || typeof end !== "object") {
@@ -70,8 +101,12 @@ function formatOutcome(end) {
       detail: `overflowed/trapped (133)${suffix}`,
     };
   }
-  if (typeof end.error === "string") {
-    const firstLine = end.error.split(/\r?\n/, 1)[0];
+  const detail =
+    end.error === undefined || end.error === null
+      ? ""
+      : formatErrorDetail(end.error);
+  if (detail) {
+    const firstLine = detail.split(/\r?\n/, 1)[0];
     if (/^RuntimeError(?::|$)/.test(firstLine)) {
       const text = firstLine.replace(/^RuntimeError(?::\s*)?/, "");
       return {
@@ -94,7 +129,7 @@ function formatOutcome(end) {
   return {
     kind: "error",
     exit_code: 1,
-    detail: end.error ?? "wasm execution failed",
+    detail: detail || "wasm execution failed",
   };
 }
 
@@ -256,6 +291,7 @@ async function runStructured({
   }
 }
 
+let outcome;
 try {
   const nodeMod = await import(hostNodeUrl.href);
   const structured = await loadStructuredHost(nodeMod);
@@ -269,14 +305,14 @@ try {
       `wasm host ${hostNodePath} exports neither structured host hooks nor run()`,
     );
   }
-  writeFileSync(outcomePath, JSON.stringify(formatOutcome(end)), "utf8");
+  outcome = formatOutcome(end);
 } catch (error) {
-  const detail =
-    error instanceof Error && error.stack ? error.stack : String(error);
-  writeFileSync(
-    outcomePath,
-    JSON.stringify({ kind: "error", exit_code: 1, detail }),
-    "utf8",
-  );
-  process.exit(0);
+  outcome = {
+    kind: "error",
+    exit_code: 1,
+    detail: formatErrorDetail(error) || "wasm execution failed",
+  };
 }
+writeFileSync(outcomePath, JSON.stringify(outcome), "utf8");
+await Promise.all([flushStream(process.stdout), flushStream(process.stderr)]);
+process.exit(0);
