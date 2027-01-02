@@ -121,7 +121,7 @@ if step == "verdict":
         output.write_text("VERIFIED_MIR\n", encoding="utf-8")
     else:
         output.write_text(
-            "#!/bin/sh\necho \"verified-ok:$*\"\n",
+            "#!/bin/sh\nif [ \"$1\" = \"sleep\" ]; then sleep 2; fi\necho \"verified-ok:$*\"\n",
             encoding="utf-8",
         )
         os.chmod(output, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP)

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import os
@@ -10,29 +9,20 @@ import re
 import shutil
 import stat
 import tarfile
-from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from collections.abc import Sequence
 from pathlib import Path
 
-from .models import STDLIB_ORDER, CheckedArchiveEntry, CheckedInspection, ProveError
+from .models import (
+    STDLIB_ORDER,
+    CheckedArchiveEntry,
+    CheckedInspection,
+    ProveError,
+    exclusive_lock,
+)
 
 _TAR_NAME_RE = re.compile(r"^([0-9a-f]{64})\.tar$")
 _COPY_CHUNK = 1 << 20
 _INDEX_VERSION = 1
-
-
-@contextmanager
-def _exclusive_lock(lock_path: Path) -> Iterator[None]:
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o644)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
 
 
 def _normalize_tar_path(raw_name: str) -> str:
@@ -60,10 +50,11 @@ def _validate_member(member: tarfile.TarInfo) -> str:
     return _normalize_tar_path(member.name)
 
 
-def _classify_primary_artifact(members: Sequence[str]) -> str:
-    non_key = [name for name in members if name and name != "key"]
+def _classify_primary_artifact(file_members: Sequence[str]) -> str:
+    non_key = [name for name in file_members if name and name != "key"]
+    file_set = set(non_key)
     for prefix in ("bazel/checked_linux_logic", "bazel/checked_logic"):
-        if any(name == prefix or name.startswith(prefix + "/") for name in non_key):
+        if f"{prefix}/libraries" in file_set:
             return prefix
     for suffix in (".contracts", ".tests.theorem", ".theorem", ".typing"):
         for name in non_key:
@@ -80,6 +71,7 @@ def _read_tar_entry(
         raise ProveError(f"Unexpected checked archive filename: {tar_path.name!r}")
     expected_key = match.group(1)
     members: list[str] = []
+    file_members: list[str] = []
     actual_key = ""
     try:
         with tarfile.open(tar_path, mode="r|") as tf:
@@ -88,6 +80,8 @@ def _read_tar_entry(
                 if not norm:
                     continue
                 members.append(norm)
+                if member.isfile():
+                    file_members.append(norm)
                 if verify_key and norm == "key" and member.isfile():
                     extracted = tf.extractfile(member)
                     if extracted is not None:
@@ -100,7 +94,7 @@ def _read_tar_entry(
         raise ProveError(f"Corrupt checked archive {tar_path.name}: {exc}") from exc
 
     key_matches = (actual_key == expected_key) if verify_key else True
-    primary = _classify_primary_artifact(members)
+    primary = _classify_primary_artifact(file_members)
     entry = CheckedArchiveEntry(
         tar_name=tar_path.name,
         key=actual_key or expected_key,
@@ -183,11 +177,14 @@ def inspect_checked_dir(
 
 def _dir_fingerprint(checked_dir: Path) -> str:
     digest = hashlib.sha256()
+    digest.update(f"{checked_dir}\n".encode())
     for path in sorted(
         p for p in checked_dir.iterdir() if p.is_file() and p.name.endswith(".tar")
     ):
         st = path.stat()
-        digest.update(f"{path.name}:{st.st_size}\n".encode())
+        digest.update(
+            f"{path.name}:{st.st_size}:{st.st_mtime_ns}:{st.st_ino}\n".encode()
+        )
     return digest.hexdigest()[:16]
 
 
@@ -256,7 +253,7 @@ class CheckedStore:
     def _load_index(self) -> dict[str, str]:
         if self._index is not None:
             return self._index
-        with _exclusive_lock(self._locks_dir / "index.lock"):
+        with exclusive_lock(self._locks_dir / "index.lock"):
             if self._index_path.is_file():
                 try:
                     raw = json.loads(self._index_path.read_text(encoding="utf-8"))
@@ -320,7 +317,7 @@ class CheckedStore:
         marker = slot_dir / ".complete"
         artifact_path = slot_dir / artifact_key
 
-        with _exclusive_lock(self._locks_dir / f"extract-{expected_key[:16]}.lock"):
+        with exclusive_lock(self._locks_dir / f"extract-{expected_key[:16]}.lock"):
             if (
                 marker.is_file()
                 and marker.read_text(encoding="utf-8").strip() == expected_key

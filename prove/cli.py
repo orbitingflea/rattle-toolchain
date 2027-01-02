@@ -421,9 +421,12 @@ def _cmd_inspect_checked(args: argparse.Namespace) -> int:
         else None
     )
     if checked_dir is None:
+        effective_release = (
+            args.release or os.environ.get("RATTLE_TOOLCHAIN_RELEASE") or None
+        )
         try:
             manifest = load_manifest(args.manifest)
-            release = manifest.get_release(args.release)
+            release = manifest.get_release(effective_release)
             resolved_env, _ = resolve_toolchain_env(
                 manifest,
                 release,

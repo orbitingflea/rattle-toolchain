@@ -187,6 +187,98 @@ def test_build_mir_and_reject_library_target(
     assert "requires a binary crate" in capsys.readouterr().err
 
 
+def test_build_clears_stale_axioms_handles_run_timeout_and_passes_interface_flags(
+    synthetic_env: SyntheticProveFixture,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fx = synthetic_env
+    base = _base_env_flags(fx)
+
+    assert (
+        main(
+            [
+                "check",
+                *base,
+                str(fx.mathlib_dir),
+                "--feature",
+                "fast",
+                "--edition",
+                "2024",
+                "--no-debug-assertions",
+                "--crate-env",
+                "MODE=prod",
+                "--max-type-depth",
+                "256",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    iface_call = [
+        c for c in read_invocations(fx.invocations_log) if c["step"] == "interface"
+    ][-1]
+    iface_args = iface_call["args"]
+    assert isinstance(iface_args, list)
+    assert "--feature" in iface_args and "mathlib/fast" in iface_args
+    assert "--edition" in iface_args and "mathlib/2024" in iface_args
+    assert "--no-debug-assertions" in iface_args
+    assert "--env" in iface_args and "mathlib/MODE=prod" in iface_args
+    assert "--max-type-depth" in iface_args and "256" in iface_args
+
+    out_bin = fx.root / "out" / "reuse.bin"
+    assert (
+        main(
+            [
+                "build",
+                *base,
+                str(fx.app_dir),
+                "-o",
+                str(out_bin),
+                "--axiom",
+                "Prim.Axiom.lem",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    first = json.loads(capsys.readouterr().out)
+    assert first["axioms"] == ["axiom Prim.Axiom.lem"]
+
+    assert main(["build", *base, str(fx.app_dir), "-o", str(out_bin), "--json"]) == 0
+    second = json.loads(capsys.readouterr().out)
+    assert second["axioms"] == []
+    assert "axioms_file" not in second
+
+    assert (
+        main(
+            [
+                "build",
+                *base,
+                str(fx.app_dir),
+                "-o",
+                str(out_bin),
+                "--run",
+                "--run-arg",
+                "sleep",
+                "--timeout",
+                "0.2",
+                "--json",
+            ]
+        )
+        == 1
+    )
+    timed_out = json.loads(capsys.readouterr().out)
+    assert timed_out["ok"] is False
+    assert timed_out["run"]["returncode"] == 124
+    assert "timed out" in timed_out["run"]["stderr"]
+
+    monkeypatch.setenv("RATTLE_TOOLCHAIN_RELEASE", "nonexistent-release-tag")
+    assert main(["check", *base, str(fx.mathlib_dir)]) == 1
+    assert "nonexistent-release-tag" in capsys.readouterr().err
+
+
 def test_bin_entrypoint_executes_directly(synthetic_env: SyntheticProveFixture) -> None:
     bin_path = default_repo_root() / "bin" / "rattle-prove"
     proc = subprocess.run(

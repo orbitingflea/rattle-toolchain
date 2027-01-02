@@ -170,3 +170,57 @@ def test_materialize_call_table_rejects_sha_mismatch(
         materialize_call_table(
             synthetic_env.rattle_src, synthetic_env.cache_dir / "ct-bad"
         )
+
+
+def test_checked_store_isolates_same_named_directories_and_rejects_empty_dirs(
+    tmp_path: Path,
+) -> None:
+    dir_a = tmp_path / "checked-a"
+    dir_b = tmp_path / "checked-b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    _write_checked_tar(dir_a, "same-key", {"library/core/core.contracts": b"aaaa"})
+    _write_checked_tar(dir_b, "same-key", {"library/core/core.contracts": b"bbbb"})
+
+    shared_cache = tmp_path / "shared-cache"
+    store_a = CheckedStore(dir_a, shared_cache)
+    store_b = CheckedStore(dir_b, shared_cache)
+    assert store_a.store_dir != store_b.store_dir
+    assert store_a.stdlib_contracts("core").read_bytes() == b"aaaa"
+    assert store_b.stdlib_contracts("core").read_bytes() == b"bbbb"
+
+    fake_dir = tmp_path / "fake-dirs"
+    fake_dir.mkdir()
+    _write_checked_tar(
+        fake_dir,
+        "empty-logic",
+        {},
+        dirs=("bazel", "bazel/checked_logic"),
+    )
+    _write_checked_tar(
+        fake_dir,
+        "dir-contracts",
+        {},
+        dirs=("library", "library/core", "library/core/core.contracts"),
+    )
+    report = inspect_checked_dir(fake_dir)
+    assert not report.ok
+    assert not report.has_checked_logic
+    assert "bazel/checked_logic" in report.missing_required
+    assert "library/core/core.contracts" in report.missing_required
+
+
+def test_materialize_call_table_rejects_doubled_separator(
+    synthetic_env: SyntheticProveFixture,
+) -> None:
+    lock_file = (
+        synthetic_env.rattle_src / "rattle" / "logic" / "linux" / "table" / "model.lock"
+    )
+    lock_file.write_text(
+        f"{'0' * 64}  x86/antt/X86//escape.antt\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ProveError, match="Malformed model.lock line"):
+        materialize_call_table(
+            synthetic_env.rattle_src, synthetic_env.cache_dir / "ct-sep"
+        )

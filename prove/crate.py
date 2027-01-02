@@ -9,10 +9,11 @@ from pathlib import Path
 from .models import STDLIB_DEPS, STDLIB_ORDER, CrateSpec, ProveError, expand_stdlib_deps
 
 _CRATE_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_STD_HINT_RE = re.compile(
-    r"\b(?:std::|println!|eprintln!|print!|eprint!|format!|vec!|String\b|Vec\b)"
+_STD_EXPLICIT_RE = re.compile(
+    r"\b(?:std::|println!|eprintln!|print!|eprint!)"
     r"|extern\s+crate\s+std\b|use\s+std\b"
 )
+_PRELUDE_ALLOC_RE = re.compile(r"(?<![:\w])(?:String|Vec)\b|(?<!::)\b(?:format|vec)!")
 _ALLOC_HINT_RE = re.compile(r"\balloc::|extern\s+crate\s+alloc\b|use\s+alloc\b")
 
 
@@ -118,21 +119,29 @@ def _infer_stdlib_deps(crate_dir: Path, root_file: Path) -> tuple[str, ...]:
     )
     uses_std = False
     uses_alloc = False
+    uses_prelude_alloc = False
     for path in files:
         try:
             text = path.read_text(encoding="utf-8", errors="ignore")
         except OSError:
             continue
-        if _STD_HINT_RE.search(text):
+        if not uses_std and _STD_EXPLICIT_RE.search(text):
             uses_std = True
-            break
-        if _ALLOC_HINT_RE.search(text):
+        if not uses_alloc and _ALLOC_HINT_RE.search(text):
             uses_alloc = True
+        if not uses_prelude_alloc and _PRELUDE_ALLOC_RE.search(text):
+            uses_prelude_alloc = True
+        if uses_std and uses_alloc:
+            break
 
+    if uses_std and uses_alloc:
+        return ("core", "alloc", "std")
     if uses_std:
         return ("core", "std")
     if uses_alloc:
         return ("core", "alloc")
+    if uses_prelude_alloc:
+        return ("core", "std")
     return ("core",)
 
 
@@ -208,10 +217,10 @@ def parse_dep_flag(raw: str) -> tuple[str, Path, tuple[str, ...]]:
                 if d.strip()
             )
             rest = path_str
-    path = Path(rest.strip())
-    if not str(path):
+    cleaned = rest.strip()
+    if not cleaned:
         raise ProveError(f"Empty path in --dep {raw!r}")
-    return name, path, dep_names
+    return name, Path(cleaned), dep_names
 
 
 def resolve_crate_graph(

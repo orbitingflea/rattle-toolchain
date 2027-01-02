@@ -54,8 +54,19 @@ def test_discover_crate_stdlib_auto_and_ambiguity(tmp_path: Path) -> None:
 
     alloc_dir = tmp_path / "alloc_demo"
     (alloc_dir / "src").mkdir(parents=True)
-    (alloc_dir / "src" / "lib.rt").write_text("use alloc::boxed;\n", encoding="utf-8")
+    (alloc_dir / "src" / "lib.rt").write_text(
+        "use alloc::vec::Vec;\nuse alloc::string::String;\npub fn f(v: Vec<u8>) -> String { String::new() }\n",
+        encoding="utf-8",
+    )
     assert discover_crate(alloc_dir).stdlib_deps == ("core", "alloc")
+
+    both_stdlib_dir = tmp_path / "alloc_and_std"
+    (both_stdlib_dir / "src").mkdir(parents=True)
+    (both_stdlib_dir / "src" / "main.rt").write_text(
+        'use alloc::boxed::Box;\npub fn main() { std::println!("hi"); }\n',
+        encoding="utf-8",
+    )
+    assert discover_crate(both_stdlib_dir).stdlib_deps == ("core", "alloc", "std")
 
     both_dir = tmp_path / "both"
     (both_dir / "src").mkdir(parents=True)
@@ -75,6 +86,9 @@ def test_dep_parsing_topological_sort_and_cycles(tmp_path: Path) -> None:
 
     with pytest.raises(ProveError, match="conflicts with standard library"):
         parse_dep_flag("core=/tmp/core")
+
+    with pytest.raises(ProveError, match="Empty path"):
+        parse_dep_flag("foo=")
 
     a = CrateSpec(
         name="a",

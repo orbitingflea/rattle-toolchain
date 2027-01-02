@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import os
 import shutil
 import stat
 import subprocess
 import tempfile
-from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -35,6 +33,7 @@ from .models import (
     ProveError,
     ProveResult,
     StepTiming,
+    exclusive_lock,
     expand_stdlib_deps,
 )
 
@@ -52,20 +51,6 @@ class _BuiltDepArtifacts:
 
     def verdict_theorem(self, sliced: bool) -> Path:
         return self.theorem if sliced else self.typing
-
-
-@contextmanager
-def _exclusive_lock(lock_path: Path) -> Iterator[None]:
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o644)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
 
 
 def _direct_interface_args(
@@ -135,12 +120,12 @@ def _prove_library_crate(
     direct_ifaces = _direct_interface_args(crate, stdlib_ifaces, built_deps)
     iface_args = [
         "interface",
-        "--crate-name",
-        crate.name,
+        *crate_condition_args(crate),
         "--output",
         str(rti),
         "--codegen-output",
         str(rtc),
+        *limit_args(options),
         *direct_ifaces,
         str(crate.root_file),
     ]
@@ -409,7 +394,7 @@ def run_trial(
     lock_path = env.cache_root / "locks" / f"trial-{target.name}-{crate_key}.lock"
 
     with (
-        _exclusive_lock(lock_path),
+        exclusive_lock(lock_path),
         tempfile.TemporaryDirectory(prefix="rattle-prove-deps-") as tmp,
     ):
         dep_work = Path(tmp)
@@ -569,6 +554,7 @@ def run_build(
             ),
             *theorems,
         ]
+        Path(f"{resolved_out}.axioms").unlink(missing_ok=True)
         step_verdict = invoke_rattle(
             env.rattle_bin,
             target.name,
@@ -599,17 +585,31 @@ def run_build(
         run_out: str | None = None
         run_err: str | None = None
         if run_after:
-            proc = subprocess.run(
-                [str(resolved_out), *run_args],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=options.timeout_s,
-                check=False,
-            )
-            run_rc = proc.returncode
-            run_out = proc.stdout
-            run_err = proc.stderr
+            try:
+                proc = subprocess.run(
+                    [str(resolved_out), *run_args],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=options.timeout_s,
+                    check=False,
+                )
+                run_rc = proc.returncode
+                run_out = proc.stdout
+                run_err = proc.stderr
+            except subprocess.TimeoutExpired as exc:
+                run_rc = 124
+                if isinstance(exc.stdout, str):
+                    run_out = exc.stdout
+                elif isinstance(exc.stdout, bytes):
+                    run_out = exc.stdout.decode("utf-8", errors="replace")
+                else:
+                    run_out = ""
+                run_err = str(exc)
+            except OSError as exc:
+                run_rc = 1
+                run_out = ""
+                run_err = str(exc)
 
         return ProveResult(
             ok=run_rc is None or run_rc == 0,

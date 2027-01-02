@@ -2,19 +2,16 @@
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import itertools
 import os
 import re
 import shutil
 import subprocess
-from collections.abc import Iterator
-from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from .models import ProveError
+from .models import ProveError, exclusive_lock
 
 _BUILD_LIB_RE = re.compile(r'"//([^"]+)":\s*"(\w+)"')
 _ANTT_FOLDER_RE = re.compile(r'name\s*=\s*"([^"]+)",\s*folder\s*=\s*"([^"]+)"')
@@ -52,20 +49,6 @@ class ResolvedLogic:
         for name, folder in self.libraries:
             args.extend(["--logic", f"{name}={folder}"])
         return args
-
-
-@contextmanager
-def _exclusive_lock(lock_path: Path) -> Iterator[None]:
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o644)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
 
 
 def _without_license_header(text: str) -> str:
@@ -109,7 +92,7 @@ def materialize_call_table(rattle_src_root: Path, dest_dir: Path) -> Path:
     src_dir = dest_dir / "src"
 
     lock_file = dest_dir.parent / f".{dest_dir.name}.lock"
-    with _exclusive_lock(lock_file):
+    with exclusive_lock(lock_file):
         if (
             marker.is_file()
             and marker.read_text(encoding="utf-8").strip() == lock_digest
@@ -122,13 +105,20 @@ def materialize_call_table(rattle_src_root: Path, dest_dir: Path) -> Path:
         shutil.rmtree(stage_dir, ignore_errors=True)
         try:
             stage_src.mkdir(parents=True, exist_ok=True)
+            stage_src_resolved = stage_src.resolve()
             children: dict[str, dict[str, None]] = {}
             for raw_line in lock_text.splitlines():
                 line = raw_line.strip()
                 if not line:
                     continue
                 expected_sha, sep, rel_path = line.partition("  ")
-                if not sep or rel_path.startswith("/") or ".." in Path(rel_path).parts:
+                path_parts = rel_path.split("/")
+                if (
+                    not sep
+                    or "\\" in rel_path
+                    or len(path_parts) < 4
+                    or any(part in ("", ".", "..") for part in path_parts)
+                ):
                     raise ProveError(f"Malformed model.lock line: {raw_line!r}")
                 source_file = x86_model / rel_path
                 if not source_file.is_file():
@@ -141,11 +131,12 @@ def materialize_call_table(rattle_src_root: Path, dest_dir: Path) -> Path:
                     raise ProveError(
                         f"SHA-256 mismatch for {rel_path}: expected {expected_sha}, got {actual_sha}"
                     )
-                parts = rel_path.split("/", 3)
-                if len(parts) < 4:
-                    raise ProveError(f"Unexpected x86-model path layout: {rel_path!r}")
-                module_rel = parts[3]
-                out_file = stage_src / module_rel
+                module_rel = "/".join(path_parts[3:])
+                out_file = (stage_src / module_rel).resolve()
+                if stage_src_resolved not in out_file.parents:
+                    raise ProveError(
+                        f"Escaping model.lock destination path: {rel_path!r}"
+                    )
                 out_file.parent.mkdir(parents=True, exist_ok=True)
                 out_file.write_text(_rename_call_table(body), encoding="utf-8")
 
@@ -213,7 +204,7 @@ def ensure_logic_source_tree(
     )
 
     expected_marker = f"{rattle_commit}:{_SPARSE_STAMP}"
-    with _exclusive_lock(lock_file):
+    with exclusive_lock(lock_file):
         if (
             marker.is_file()
             and marker.read_text(encoding="utf-8").strip() == expected_marker

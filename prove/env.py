@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import os
 import shutil
 import subprocess
-from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -18,7 +16,13 @@ from toolchain.manifest import ManifestError, load_manifest
 
 from .checked import CheckedStore
 from .logic import ResolvedLogic, ensure_logic_source_tree, resolve_logic_inputs
-from .models import STDLIB_DEPS, STDLIB_ORDER, ProveError, expand_stdlib_deps
+from .models import (
+    STDLIB_DEPS,
+    STDLIB_ORDER,
+    ProveError,
+    exclusive_lock,
+    expand_stdlib_deps,
+)
 
 
 @dataclass(frozen=True)
@@ -41,20 +45,6 @@ class ProveEnv:
             cache_root=self.cache_root,
             label=label,
         )
-
-
-@contextmanager
-def _exclusive_lock(lock_path: Path) -> Iterator[None]:
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o644)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
 
 
 def resolve_prove_env(
@@ -88,9 +78,13 @@ def resolve_prove_env(
         Path(os.environ["RATTLE_SRC"]) if os.environ.get("RATTLE_SRC") else None
     )
 
+    effective_release = (
+        release_tag or os.environ.get("RATTLE_TOOLCHAIN_RELEASE") or None
+    )
+
     try:
         manifest = load_manifest(manifest_path)
-        release = manifest.get_release(release_tag)
+        release = manifest.get_release(effective_release)
     except ManifestError as exc:
         raise ProveError(str(exc)) from exc
 
@@ -172,7 +166,7 @@ def ensure_stdlib_interfaces(
     lock_path = env.cache_root / "locks" / f"stdlib-ifaces-{fingerprint}.lock"
 
     results: dict[str, tuple[Path, Path]] = {}
-    with _exclusive_lock(lock_path):
+    with exclusive_lock(lock_path):
         iface_root.mkdir(parents=True, exist_ok=True)
         for crate in closure:
             rti = iface_root / f"{crate}.rti"
