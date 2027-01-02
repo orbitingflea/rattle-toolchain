@@ -8,6 +8,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -345,11 +346,9 @@ def _ensure_cache_root(stdlib_root: Path) -> None:
     stdlib_root.mkdir(parents=True, exist_ok=True)
     if not _has_valid_cache_marker(stdlib_root):
         marker = stdlib_root / CACHE_MARKER_NAME
-        fd, tmp_name = tempfile.mkstemp(prefix=".tmp-marker-", dir=stdlib_root)
-        tmp_path = Path(tmp_name)
+        tmp_path = stdlib_root / f".tmp-marker-{os.getpid()}-{threading.get_ident()}"
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(CACHE_MARKER_CONTENT)
+            tmp_path.write_bytes(CACHE_MARKER_BYTES)
             os.replace(tmp_path, marker)
         except BaseException:
             tmp_path.unlink(missing_ok=True)
@@ -462,6 +461,7 @@ def use_stdlib(
                     profile=profile,
                 )
                 if artifacts is None:
+                    _validate_cache_root(stdlib_root)
                     if not _has_valid_cache_marker(stdlib_root):
                         init_wait = remaining_timeout(
                             deadline, timeout, ["flock", str(init_lock)]
@@ -555,7 +555,9 @@ def clean_cache(
     if not cache_lock.exists():
         if not stdlib_dir.exists() and not stdlib_dir.is_symlink():
             return stdlib_dir
-        if stdlib_dir.is_symlink() or not _has_valid_cache_marker(stdlib_dir):
+        if (
+            stdlib_dir.is_symlink() or not _has_valid_cache_marker(stdlib_dir)
+        ) and not cache_lock.exists():
             raise ToolchainError(
                 f"Refusing to clean {stdlib_dir}: missing {CACHE_MARKER_NAME} marker"
             )

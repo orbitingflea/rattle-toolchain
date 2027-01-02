@@ -57,11 +57,12 @@ def _parse_missing_capabilities(stderr_text: str) -> tuple[MissingCapability, ..
 
 
 def _wasm_lock_path(wasm_dir: Path, wasm_cli: Path | None = None) -> Path:
-    if wasm_cli is not None:
-        resolved_cli = wasm_cli.expanduser().resolve()
-        if resolved_cli.parent.name == "src":
-            return resolved_cli.parent.parent / "build" / ".rattle-xrun.lock"
-    return wasm_dir.expanduser().resolve() / "build" / ".rattle-xrun.lock"
+    base = (
+        wasm_cli.expanduser().resolve().parent.parent
+        if wasm_cli is not None
+        else wasm_dir.expanduser().resolve()
+    )
+    return base / "build" / ".rattle-xrun.lock"
 
 
 def _ygg_derived_crate_name(source: Path) -> str:

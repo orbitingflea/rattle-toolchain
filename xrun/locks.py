@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import fcntl
 import os
+import stat
 import subprocess
 import time
 from collections.abc import Collection, Generator
@@ -33,12 +34,21 @@ def file_lock(
     distinct_from: Collection[tuple[int, int]] = (),
 ) -> Generator[tuple[int, int]]:
     """Acquire an advisory flock on lock_path, optionally bounded by timeout."""
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDONLY | os.O_CLOEXEC, 0o644)
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(
+            lock_path,
+            os.O_CREAT | os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK,
+            0o644,
+        )
+    except OSError as exc:
+        raise ToolchainError(f"Cannot open lock file {lock_path}: {exc}") from exc
     mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
     locked = False
     try:
         st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ToolchainError(f"Lock path is not a regular file: {lock_path}")
         lock_id = (st.st_dev, st.st_ino)
         if lock_id in distinct_from:
             raise ToolchainError(

@@ -534,6 +534,65 @@ def test_file_lock_works_on_readonly_lock_file_and_corrupt_marker(
     with pytest.raises(ToolchainError, match=CACHE_MARKER_NAME):
         clean_cache(fake_toolchain)
 
+    fifo_path = tmp_path / "pipe.lock"
+    os.mkfifo(fifo_path)
+    with (
+        pytest.raises(ToolchainError, match="not a regular file"),
+        file_lock(fifo_path, timeout=0.1),
+    ):
+        pass
+
+
+def test_readonly_wasm_dir_and_marker_permissions_and_symlink_cache(
+    fake_toolchain, tmp_path: Path
+) -> None:
+    ensure_stdlib(fake_toolchain)
+    marker = fake_toolchain.cache_dir / "stdlib" / CACHE_MARKER_NAME
+    assert stat.S_IMODE(marker.stat().st_mode) & stat.S_IROTH
+
+    target_dir = tmp_path / "real-stdlib"
+    target_dir.mkdir()
+    (target_dir / CACHE_MARKER_NAME).write_bytes(marker.read_bytes())
+    symlink_cache = tmp_path / "sym-cache"
+    (symlink_cache / "locks").mkdir(parents=True)
+    (symlink_cache / "locks" / "stdlib.lock").write_bytes(b"")
+    (symlink_cache / "stdlib").symlink_to(target_dir)
+    sym_paths = resolve_toolchain(
+        rattle_home=fake_toolchain.rattle_home,
+        cache_dir=symlink_cache,
+        env={},
+    )
+    with pytest.raises(ToolchainError, match="symbolic link"):
+        ensure_stdlib(sym_paths)
+
+    if os.geteuid() != 0:
+        ro_wasm = tmp_path / "ro-wasm"
+        (ro_wasm / "src").mkdir(parents=True)
+        (ro_wasm / "host").mkdir(parents=True)
+        (ro_wasm / "src" / "cli.ts").write_text(
+            fake_toolchain.wasm_cli.read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        (ro_wasm / "host" / "node.js").write_text(
+            (fake_toolchain.wasm_dir / "host" / "node.js").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        ro_wasm.chmod(0o555)
+        try:
+            ro_paths = resolve_toolchain(
+                rattle_home=fake_toolchain.rattle_home,
+                wasm_dir=ro_wasm,
+                cache_dir=tmp_path / "ro-cache",
+                env={},
+            )
+            prog = tmp_path / "ro.rt"
+            prog.write_text("//@stdout=ok\n", encoding="utf-8")
+            graph = resolve_crate_graph(prog)
+            res = run_wasm(ro_paths, graph)
+            assert res.kind == "compile_error"
+            assert "Cannot open lock file" in res.detail
+        finally:
+            ro_wasm.chmod(0o755)
+
 
 def test_wasm_compile_timeout_deducts_lock_wait_time(
     fake_toolchain, tmp_path: Path
