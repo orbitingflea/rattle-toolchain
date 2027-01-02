@@ -16,7 +16,7 @@ _RATTLE_RULES = frozenset(
     }
 )
 _VERDICT_FOREIGN_RE = re.compile(r"^axiom\s+([^,\s]+),\s*of the symbol\s+`([^`]+)`$")
-_VERDICT_LOGIC_RE = re.compile(r"^axiom\s+([A-Za-z_][A-Za-z0-9_.'-]*)(?:,\s*in\s+.+)?$")
+_VERDICT_LOGIC_RE = re.compile(r"^axiom\s+([^,\s]+)(?:,\s*in\s+.+)?$")
 _VERDICT_HEADER_RE = re.compile(
     r"^(?:foreign|logic)\s+axioms\s*:?$|^no\s+axioms\.?$|^\(none\)$", re.I
 )

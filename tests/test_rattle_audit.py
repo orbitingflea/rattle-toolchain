@@ -13,7 +13,8 @@ def test_verdict_axioms_and_parse_error(tmp_path: Path, capsys) -> None:
         "    fn run() -> i32\n"
         "Logic axioms:\n"
         "axiom Prim.Axiom.lem, in antt itself\n"
-        '    axiom "Prim.Axiom.lem" {ℓ} : "Prim.Axiom.Lem" {ℓ}\n',
+        '    axiom "Prim.Axiom.lem" {ℓ} : "Prim.Axiom.Lem" {ℓ}\n'
+        "axiom α-zero, in Demo.Proof\n",
         encoding="utf-8",
     )
     exit_code = main(["--json", str(verdict)])
@@ -22,6 +23,7 @@ def test_verdict_axioms_and_parse_error(tmp_path: Path, capsys) -> None:
     assert {(f["rule"], f["subject"]) for f in payload["findings"]} == {
         ("verdict.foreign_axiom", "app::ffi::run"),
         ("verdict.logic_axiom", "Prim.Axiom.lem"),
+        ("verdict.logic_axiom", "α-zero"),
     }
 
     bad = tmp_path / "bad.verdict.axioms"
