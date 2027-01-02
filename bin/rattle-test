@@ -1,0 +1,21 @@
+#!/usr/bin/env python3
+"""CLI wrapper for standalone Rattle test runner (`rattle-test`)."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+
+def _run() -> int:
+    from rtest.cli import main
+
+    return main()
+
+
+if __name__ == "__main__":
+    sys.exit(_run())
