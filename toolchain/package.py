@@ -10,6 +10,7 @@ import re
 import stat
 import subprocess
 import tarfile
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
@@ -52,6 +53,33 @@ class PackageResult:
     archive_reports: tuple[ArchiveReport, ...]
 
 
+def _ancestor_dir_ids(
+    resolved_dir: Path, boundary_resolved: Path
+) -> set[tuple[int, int]]:
+    ids: set[tuple[int, int]] = set()
+    cur = resolved_dir
+    while True:
+        try:
+            anc_stat = os.stat(cur)
+        except OSError as exc:
+            raise PackageError(
+                f"Unreadable directory during packaging: {cur}: {exc}"
+            ) from exc
+        ids.add((anc_stat.st_dev, anc_stat.st_ino))
+        if cur == boundary_resolved or cur.parent == cur:
+            break
+        cur = cur.parent
+    return ids
+
+
+def _scan_sorted_entries(cur_path: Path) -> list[os.DirEntry[str]]:
+    try:
+        with os.scandir(cur_path) as it:
+            return sorted(it, key=lambda entry: entry.name)
+    except OSError as exc:
+        raise PackageError(f"Unreadable directory during packaging: {exc}") from exc
+
+
 def _collect_dereferenced_entries(
     base_dir: Path,
     archive_prefix: str,
@@ -83,86 +111,91 @@ def _collect_dereferenced_entries(
         raise PackageError(
             f"Directory symlink escapes source tree: {base_dir} -> {base_resolved}"
         )
-    ancestors: set[tuple[int, int]] = set()
-    cur_ancestor = base_resolved
-    while True:
-        anc_stat = os.stat(cur_ancestor)
-        ancestors.add((anc_stat.st_dev, anc_stat.st_ino))
-        if cur_ancestor == boundary_resolved or cur_ancestor.parent == cur_ancestor:
-            break
-        cur_ancestor = cur_ancestor.parent
 
-    def _walk(cur_path: Path) -> None:
+    ancestors = _ancestor_dir_ids(base_resolved, boundary_resolved)
+    stack: list[
+        tuple[Path, Path, str, Iterator[os.DirEntry[str]], tuple[tuple[int, int], ...]]
+    ] = [(base_dir, base_resolved, root_arc, iter(_scan_sorted_entries(base_dir)), ())]
+
+    while stack:
+        cur_path, cur_resolved, cur_arc, children, added_ancestors = stack[-1]
+        entry = next(children, None)
+        if entry is None:
+            stack.pop()
+            ancestors.difference_update(added_ancestors)
+            continue
+
+        entry_path = cur_path / entry.name
         try:
-            with os.scandir(cur_path) as it:
-                children = sorted(it, key=lambda entry: entry.name)
+            st = entry.stat(follow_symlinks=True)
         except OSError as exc:
-            raise PackageError(f"Unreadable directory during packaging: {exc}") from exc
-
-        for entry in children:
-            entry_path = cur_path / entry.name
-            try:
-                st = entry.stat(follow_symlinks=True)
-            except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOENT, errno.ENOTDIR):
+                if entry.name in exclude_files:
+                    continue
                 if exc.errno == errno.ELOOP:
                     raise PackageError(
                         f"Symlink cycle detected in package input: {entry_path}"
                     ) from exc
-                if exc.errno in (errno.ENOENT, errno.ENOTDIR):
-                    if entry.name in exclude_files:
-                        continue
-                    raise PackageError(
-                        f"Expected regular file after dereferencing: {entry_path}"
-                    ) from exc
                 raise PackageError(
-                    f"Unreadable entry during packaging: {entry_path}: {exc}"
+                    f"Expected regular file after dereferencing: {entry_path}"
                 ) from exc
+            raise PackageError(
+                f"Unreadable entry during packaging: {entry_path}: {exc}"
+            ) from exc
 
-            if stat.S_ISDIR(st.st_mode):
-                if entry.name in exclude_dirs:
-                    continue
+        is_symlink = entry.is_symlink()
+        entry_arc = f"{cur_arc}/{entry.name}" if cur_arc else entry.name
+        if stat.S_ISDIR(st.st_mode):
+            if entry.name in exclude_dirs:
+                continue
+            if is_symlink:
                 resolved_dir = entry_path.resolve()
                 if not resolved_dir.is_relative_to(boundary_resolved):
                     raise PackageError(
                         f"Directory symlink escapes source tree: {entry_path} -> {resolved_dir}"
                     )
-                dir_id = (st.st_dev, st.st_ino)
-                if dir_id in ancestors:
-                    raise PackageError(
-                        f"Symlink cycle detected in package input: {entry_path}"
-                    )
-                entries[_join_arc(root_arc, entry_path.relative_to(base_dir))] = None
-                ancestors.add(dir_id)
-                try:
-                    _walk(entry_path)
-                finally:
-                    ancestors.remove(dir_id)
-                continue
-
-            if entry.name in exclude_files:
-                continue
-            if not stat.S_ISREG(st.st_mode):
+            else:
+                resolved_dir = cur_resolved / entry.name
+            dir_id = (st.st_dev, st.st_ino)
+            if dir_id in ancestors:
                 raise PackageError(
-                    f"Expected regular file after dereferencing: {entry_path}"
+                    f"Symlink cycle detected in package input: {entry_path}"
                 )
+            entries[entry_arc] = None
+            new_ancestors = (
+                _ancestor_dir_ids(resolved_dir, boundary_resolved) - ancestors
+                if is_symlink
+                else {dir_id}
+            )
+            ancestors.update(new_ancestors)
+            stack.append(
+                (
+                    entry_path,
+                    resolved_dir,
+                    entry_arc,
+                    iter(_scan_sorted_entries(entry_path)),
+                    tuple(new_ancestors),
+                )
+            )
+            continue
+
+        if entry.name in exclude_files:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            raise PackageError(
+                f"Expected regular file after dereferencing: {entry_path}"
+            )
+        if is_symlink:
             src = entry_path.resolve()
             if not src.is_relative_to(boundary_resolved):
                 raise PackageError(
                     f"File symlink escapes source tree: {entry_path} -> {src}"
                 )
-            entries[_join_arc(root_arc, entry_path.relative_to(base_dir))] = src
+        else:
+            src = cur_resolved / entry.name
+        entries[entry_arc] = src
 
-    _walk(base_dir)
     return sorted(entries.items(), key=lambda pair: pair[0])
-
-
-def _join_arc(prefix: str, rel: Path) -> str:
-    rel_posix = "" if rel == Path(".") else rel.as_posix()
-    if not prefix:
-        return rel_posix
-    if not rel_posix:
-        return prefix
-    return f"{prefix}/{rel_posix}"
 
 
 def _write_deterministic_tar(
