@@ -224,7 +224,7 @@ def _run_interpret_case_seeds(
         return []
     active_harness = "plain"
     active_crate = "rtest_interp_plain"
-    active_mir = _compile_interpret_harness_mir(suite, env, case.test_id, with_io=False)
+    active_mir: Path | None = None
 
     def _run_interpret_once(
         harness: str,
@@ -271,14 +271,53 @@ def _run_interpret_case_seeds(
         started = time.monotonic()
         deadline = started + timeout_s
         executed_harness = active_harness
-        rc, stdout_bytes, stderr_bytes, timed_out, outcome_text = _run_interpret_once(
-            active_harness,
-            active_crate,
-            active_mir,
-            run_idx=idx,
-            seed=seed,
-            run_timeout_s=timeout_s,
-        )
+        rc = 0
+        stdout_bytes = b""
+        stderr_bytes = b""
+        timed_out = False
+        outcome_text = ""
+
+        if active_mir is None:
+            try:
+                active_mir = _compile_interpret_harness_mir(
+                    suite,
+                    env,
+                    case.test_id,
+                    with_io=False,
+                    timeout_s=timeout_s,
+                )
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                rc = 124
+            else:
+                if fail_fast and stop_event.is_set():
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    timed_out = True
+                    rc = 124
+                else:
+                    rc, stdout_bytes, stderr_bytes, timed_out, outcome_text = (
+                        _run_interpret_once(
+                            active_harness,
+                            active_crate,
+                            active_mir,
+                            run_idx=idx,
+                            seed=seed,
+                            run_timeout_s=remaining,
+                        )
+                    )
+        else:
+            rc, stdout_bytes, stderr_bytes, timed_out, outcome_text = (
+                _run_interpret_once(
+                    active_harness,
+                    active_crate,
+                    active_mir,
+                    run_idx=idx,
+                    seed=seed,
+                    run_timeout_s=timeout_s,
+                )
+            )
 
         if (
             not timed_out

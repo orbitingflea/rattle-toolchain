@@ -432,7 +432,7 @@ else:
     sys.exit(2)
 """,
     )
-    ticks = iter([0.0, 10.0, 10.2, 11.5, 11.6, 20.0, 20.1, 20.2])
+    ticks = iter([0.0, 10.0, 10.1, 10.2, 11.5, 11.6, 20.0, 20.1, 20.2])
     real_monotonic = time.monotonic
     monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
     assert time.monotonic is real_monotonic
