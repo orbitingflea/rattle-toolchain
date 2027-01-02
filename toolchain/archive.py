@@ -100,6 +100,8 @@ def open_archive_stream(path: Path) -> Iterator[tarfile.TarFile]:
         try:
             with tarfile.open(fileobj=proc.stdout, mode="r|") as tf:
                 yield tf
+            while proc.stdout.read(_HASH_CHUNK_BYTES):
+                pass
         except BaseException:
             body_failed = True
             proc.terminate()

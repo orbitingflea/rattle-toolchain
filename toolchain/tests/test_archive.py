@@ -13,6 +13,7 @@ from toolchain.archive import (
     ArchiveError,
     format_sha256sums,
     inspect_archive,
+    open_archive_stream,
     parse_sha256sums,
     safe_extract,
 )
@@ -179,3 +180,36 @@ def test_safe_extract_unpacks_valid_wasm_archive(tmp_path: Path) -> None:
     report = safe_extract(archive, dest, "wasm", root, strict_determinism=True)
     assert report.file_count == 5
     assert (dest / root / "src" / "cli.ts").read_text(encoding="utf-8") == "console.log(1);"
+
+
+def test_open_archive_stream_handles_padded_zst_and_catches_trailing_corruption(
+    tmp_path: Path,
+) -> None:
+    root = "ygg-rattle-wasm-1234567"
+    tar_path = tmp_path / "padded.tar"
+    zst_path = tmp_path / "padded.tar.zst"
+    with tarfile.open(tar_path, "w") as tf:
+        for rel, payload in (
+            (f"{root}/LICENSE", b"MIT"),
+            (f"{root}/package.json", b"{}"),
+            (f"{root}/src/cli.ts", b"console.log(1);"),
+            (f"{root}/host/node.js", b""),
+            (f"{root}/runtime/ygg_runtime.rt", b""),
+        ):
+            info = _file_info(rel)
+            info.size = len(payload)
+            tf.addfile(info, io.BytesIO(payload))
+    with tar_path.open("ab") as handle:
+        handle.write(b"\0" * (256 * 1024))
+    subprocess.run(["zstd", "-1", "-f", str(tar_path), "-o", str(zst_path)], check=True)
+
+    with open_archive_stream(zst_path) as tf:
+        names = [m.name for m in tf]
+    assert f"{root}/src/cli.ts" in names
+    report = inspect_archive(zst_path, "wasm", root, strict_determinism=True)
+    assert report.file_count == 5
+
+    corrupt_zst = tmp_path / "corrupt-tail.tar.zst"
+    corrupt_zst.write_bytes(zst_path.read_bytes() + b"not-a-valid-zstd-frame")
+    with pytest.raises(ArchiveError, match="zstd decompression failed"):
+        inspect_archive(corrupt_zst, "wasm", root)
