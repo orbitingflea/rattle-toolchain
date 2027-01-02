@@ -141,3 +141,62 @@ def test_package_preserves_dotfiles_and_blocks_escapes_and_nested_out_dir(
             wasm_commit=WASM_COMMIT,
             out_dir=tmp_path / "dist-escape",
         )
+
+
+def test_package_rejects_mutual_symlink_cycle_and_allows_diamond_dag(
+    tmp_path: Path,
+) -> None:
+    rattle_dir, wasm_dir = create_synthetic_upstreams(tmp_path)
+    shared = wasm_dir / "src" / "shared"
+    shared.mkdir()
+    (shared / "util.ts").write_text("export const x = 1;\n", encoding="utf-8")
+    (wasm_dir / "src" / "d1").mkdir()
+    (wasm_dir / "src" / "d2").mkdir()
+    os.symlink("../shared", wasm_dir / "src" / "d1" / "ref")
+    os.symlink("../shared", wasm_dir / "src" / "d2" / "ref")
+
+    out_dag = tmp_path / "dist-dag"
+    res = package_release(
+        rattle_dir=rattle_dir,
+        wasm_dir=wasm_dir,
+        rattle_commit=RATTLE_COMMIT,
+        wasm_commit=WASM_COMMIT,
+        out_dir=out_dag,
+        zstd_level=1,
+    )
+    wasm_archive = out_dag / res.release.assets["wasm"].filename
+    with open_archive_stream(wasm_archive) as tf:
+        wasm_names = {m.name for m in tf}
+    assert f"ygg-rattle-wasm-{WASM_COMMIT[:7]}/src/d1/ref/util.ts" in wasm_names
+    assert f"ygg-rattle-wasm-{WASM_COMMIT[:7]}/src/d2/ref/util.ts" in wasm_names
+
+    dir_a = wasm_dir / "src" / "cycle_a"
+    dir_b = wasm_dir / "src" / "cycle_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    os.symlink("../cycle_b", dir_a / "to_b")
+    os.symlink("../cycle_a", dir_b / "to_a")
+
+    with pytest.raises(PackageError, match="Symlink cycle detected"):
+        package_release(
+            rattle_dir=rattle_dir,
+            wasm_dir=wasm_dir,
+            rattle_commit=RATTLE_COMMIT,
+            wasm_commit=WASM_COMMIT,
+            out_dir=tmp_path / "dist-cycle",
+            zstd_level=1,
+        )
+
+    (dir_a / "to_b").unlink()
+    (dir_b / "to_a").unlink()
+    os.symlink("nonexistent", wasm_dir / "node_modules" / "broken_bin")
+    os.symlink("..", wasm_dir / "src" / "up")
+    with pytest.raises(PackageError, match=r"Symlink cycle detected.*src/up$"):
+        package_release(
+            rattle_dir=rattle_dir,
+            wasm_dir=wasm_dir,
+            rattle_commit=RATTLE_COMMIT,
+            wasm_commit=WASM_COMMIT,
+            out_dir=tmp_path / "dist-up-cycle",
+            zstd_level=1,
+        )
