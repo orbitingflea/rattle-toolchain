@@ -82,14 +82,12 @@ function formatOutcome(end) {
           : "overflowed/trapped (133)",
       };
     }
-    if (/^RangeError:\s*.*call stack/i.test(firstLine)) {
+    if (/^RangeError:\s*Maximum call stack size exceeded\b/.test(firstLine)) {
       const text = firstLine.replace(/^RangeError:\s*/, "");
       return {
         kind: "trap",
         exit_code: 133,
-        detail: text
-          ? `overflowed/trapped (133): ${text}`
-          : "overflowed/trapped (133)",
+        detail: `overflowed/trapped (133): ${text}`,
       };
     }
   }
@@ -273,9 +271,12 @@ try {
   }
   writeFileSync(outcomePath, JSON.stringify(formatOutcome(end)), "utf8");
 } catch (error) {
+  const detail =
+    error instanceof Error && error.stack ? error.stack : String(error);
   writeFileSync(
     outcomePath,
-    JSON.stringify({ kind: "error", exit_code: 1, detail: String(error) }),
+    JSON.stringify({ kind: "error", exit_code: 1, detail }),
     "utf8",
   );
+  process.exit(0);
 }

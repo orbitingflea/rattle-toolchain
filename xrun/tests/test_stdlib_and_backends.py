@@ -460,6 +460,7 @@ export async function run(bytes) {
   const directives = JSON.parse(Buffer.from(bytes).toString("utf8"));
   process.stderr.write("prog-err-line\n");
   if (directives["host-fail"] === "throw") {
+    setInterval(() => {}, 10000);
     throw new Error("boom host exception");
   }
   if (directives["host-fail"] === "exit2") {
@@ -482,10 +483,24 @@ export async function run(bytes) {
 
     throw_prog = tmp_path / "throw_fail.rt"
     throw_prog.write_text("//@host-fail=throw\n", encoding="utf-8")
-    assert main([*base_flags, "run", "--backend", "wasm", str(throw_prog)]) == 1
+    assert (
+        main(
+            [
+                *base_flags,
+                "run",
+                "--backend",
+                "wasm",
+                "--timeout",
+                "2",
+                str(throw_prog),
+            ]
+        )
+        == 1
+    )
     throw_err = capsys.readouterr().err
     assert throw_err.count("prog-err-line") == 1
     assert throw_err.count("boom host exception") == 1
+    assert "host/node.js" in throw_err
 
     exit2_prog = tmp_path / "exit2_fail.rt"
     exit2_prog.write_text("//@host-fail=exit2\n", encoding="utf-8")
