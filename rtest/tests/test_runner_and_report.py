@@ -9,6 +9,7 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -238,7 +239,10 @@ else:
 """,
     )
     ticks = iter([0.0, 10.0, 10.2, 11.5, 11.6, 20.0, 20.1, 20.2])
-    monkeypatch.setattr(runner.time, "monotonic", lambda: next(ticks))
+    real_monotonic = time.monotonic
+    monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    assert time.monotonic is real_monotonic
+    _ = time.monotonic()
 
     case = TestCase(
         test_id="0000000000000007", name="demo::io_budget_end", expected="pass"
@@ -265,12 +269,14 @@ else:
     assert second.harness == "with_io"
     assert second.stdout == "io-out-1\n"
     assert io_interpret_log.read_text(encoding="utf-8").splitlines() == ["1"]
+    assert next(ticks, None) is None
 
 
 def test_interpret_fail_fast_skips_io_interpret_after_compile(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     io_compile_started = tmp_path / "io_compile_started"
+    io_compile_finished = tmp_path / "io_compile_finished"
     stop_event_marked = tmp_path / "stop_event_marked"
     io_interpret_ran = tmp_path / "io_interpret_ran"
 
@@ -318,6 +324,7 @@ while i < len(args):
 out.parent.mkdir(parents=True, exist_ok=True)
 tid = out.parent.name
 io_compile_started = pathlib.Path({str(io_compile_started)!r})
+io_compile_finished = pathlib.Path({str(io_compile_finished)!r})
 stop_event_marked = pathlib.Path({str(stop_event_marked)!r})
 io_interpret_ran = pathlib.Path({str(io_interpret_ran)!r})
 
@@ -327,7 +334,12 @@ if step == "mir":
         deadline = time.monotonic() + 5.0
         while not stop_event_marked.is_file() and time.monotonic() < deadline:
             time.sleep(0.01)
+        if not stop_event_marked.is_file():
+            sys.stderr.write("timed out waiting for stop_event\\n")
+            sys.exit(3)
     out.write_text(f"mir:{{crate_name}}\\n", encoding="utf-8")
+    if crate_name == "rtest_interp_io":
+        io_compile_finished.write_text("done", encoding="utf-8")
 elif step == "interpret":
     if tid == "0000000000000001":
         if crate_name == "rtest_interp_io":
@@ -339,6 +351,9 @@ elif step == "interpret":
         deadline = time.monotonic() + 5.0
         while not io_compile_started.is_file() and time.monotonic() < deadline:
             time.sleep(0.01)
+        if not io_compile_started.is_file():
+            sys.stderr.write("timed out waiting for io compile to start\\n")
+            sys.exit(3)
         out.write_text("returned 51\\n", encoding="utf-8")
     else:
         sys.exit(2)
@@ -364,9 +379,13 @@ else:
     report = execute_test_suite(
         suite, env, jobs=2, fail_fast=True, seeds=(0,), timeout_s=10.0
     )
+    assert io_compile_started.is_file()
+    assert stop_event_marked.is_file()
+    assert io_compile_finished.is_file()
     assert not io_interpret_ran.exists()
     assert report.failed == 1
     assert [r.case.name for r in report.results] == ["demo::failing_worker"]
+    assert report.results[0].outcome == "returned 51"
 
 
 def test_interpret_fail_fast_skips_compiling_queued_harnesses(tmp_path: Path) -> None:
