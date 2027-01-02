@@ -90,6 +90,7 @@ def _run_process_case(
     assert suite.backend in ("native", "native-o3", "wasm")
     backend: BackendName = suite.backend
     started = time.monotonic()
+    deadline = started + timeout_s
 
     if backend in ("native", "native-o3"):
         assert suite.plain_binary is not None
@@ -135,9 +136,14 @@ def _run_process_case(
     timed_out = False
 
     for harness_name, cmd in candidates:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            timed_out = True
+            rc = 124
+            break
         chosen_harness = harness_name
         rc, stdout_bytes, stderr_bytes, timed_out = _run_subprocess(
-            cmd, timeout_s=timeout_s
+            cmd, timeout_s=remaining
         )
         if timed_out or normalize_exit_code(rc) != NO_SUCH_TEST_EXIT_CODE:
             break
@@ -211,86 +217,101 @@ def _run_interpret_case_seeds(
     stop_event: threading.Event,
     fail_fast: bool,
 ) -> list[TestResult]:
-    plain_mir = _compile_interpret_harness_mir(suite, env, case.test_id, with_io=False)
-    io_mir: Path | None = None
+    if not seeds or (fail_fast and stop_event.is_set()):
+        return []
     active_harness = "plain"
     active_crate = "rtest_interp_plain"
-    active_mir = plain_mir
+    active_mir = _compile_interpret_harness_mir(suite, env, case.test_id, with_io=False)
+
+    def _run_interpret_once(
+        harness: str,
+        crate: str,
+        mir_path: Path,
+        *,
+        run_idx: int,
+        seed: int,
+        run_timeout_s: float,
+    ) -> tuple[int, bytes, bytes, bool, str]:
+        outcome_path = (
+            suite.work_dir
+            / "interp"
+            / case.test_id
+            / f"{harness}-run-{run_idx}-seed-{seed}.outcome"
+        )
+        outcome_path.unlink(missing_ok=True)
+        proc_rc, out_bytes, err_bytes, proc_timed_out = _run_subprocess(
+            [
+                str(env.rattle_bin),
+                "interpret",
+                "--crate-name",
+                crate,
+                "--seed",
+                str(seed),
+                "--output",
+                str(outcome_path),
+                *(str(p) for p in suite.interpret_mirs),
+                str(mir_path),
+            ],
+            timeout_s=run_timeout_s,
+        )
+        text = (
+            outcome_path.read_text(encoding="utf-8", errors="replace").strip()
+            if outcome_path.is_file()
+            else ""
+        )
+        return proc_rc, out_bytes, err_bytes, proc_timed_out, text
 
     results: list[TestResult] = []
     for idx, seed in enumerate(seeds):
         if fail_fast and stop_event.is_set():
             break
         started = time.monotonic()
-        outcome_path = (
-            suite.work_dir
-            / "interp"
-            / case.test_id
-            / f"{active_harness}-run-{idx}-seed-{seed}.outcome"
-        )
-        outcome_path.unlink(missing_ok=True)
-        rc, stdout_bytes, stderr_bytes, timed_out = _run_subprocess(
-            [
-                str(env.rattle_bin),
-                "interpret",
-                "--crate-name",
-                active_crate,
-                "--seed",
-                str(seed),
-                "--output",
-                str(outcome_path),
-                *(str(p) for p in suite.interpret_mirs),
-                str(active_mir),
-            ],
-            timeout_s=timeout_s,
-        )
-        outcome_text = (
-            outcome_path.read_text(encoding="utf-8", errors="replace").strip()
-            if outcome_path.is_file()
-            else ""
+        deadline = started + timeout_s
+        rc, stdout_bytes, stderr_bytes, timed_out, outcome_text = _run_interpret_once(
+            active_harness,
+            active_crate,
+            active_mir,
+            run_idx=idx,
+            seed=seed,
+            run_timeout_s=timeout_s,
         )
 
         if (
-            idx == 0
-            and not timed_out
+            not timed_out
             and rc == 0
             and active_harness == "plain"
             and suite.has_io_tests
             and outcome_text.splitlines()[:1] == [f"returned {NO_SUCH_TEST_EXIT_CODE}"]
         ):
-            io_mir = _compile_interpret_harness_mir(
-                suite, env, case.test_id, with_io=True
-            )
-            active_harness = "with_io"
-            active_crate = "rtest_interp_io"
-            active_mir = io_mir
-            outcome_path = (
-                suite.work_dir
-                / "interp"
-                / case.test_id
-                / f"{active_harness}-run-{idx}-seed-{seed}.outcome"
-            )
-            outcome_path.unlink(missing_ok=True)
-            rc, stdout_bytes, stderr_bytes, timed_out = _run_subprocess(
-                [
-                    str(env.rattle_bin),
-                    "interpret",
-                    "--crate-name",
-                    active_crate,
-                    "--seed",
-                    str(seed),
-                    "--output",
-                    str(outcome_path),
-                    *(str(p) for p in suite.interpret_mirs),
-                    str(active_mir),
-                ],
-                timeout_s=timeout_s,
-            )
-            outcome_text = (
-                outcome_path.read_text(encoding="utf-8", errors="replace").strip()
-                if outcome_path.is_file()
-                else ""
-            )
+            if fail_fast and stop_event.is_set():
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                timed_out = True
+                rc = 124
+                outcome_text = ""
+            else:
+                active_mir = _compile_interpret_harness_mir(
+                    suite, env, case.test_id, with_io=True
+                )
+                active_harness = "with_io"
+                active_crate = "rtest_interp_io"
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    timed_out = True
+                    rc = 124
+                    outcome_text = ""
+                else:
+                    rc, stdout_bytes, stderr_bytes, timed_out, outcome_text = (
+                        _run_interpret_once(
+                            active_harness,
+                            active_crate,
+                            active_mir,
+                            run_idx=idx,
+                            seed=seed,
+                            run_timeout_s=remaining,
+                        )
+                    )
 
         if not timed_out and rc != 0:
             status: str = "failed"

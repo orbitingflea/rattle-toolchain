@@ -206,7 +206,14 @@ def test_junit_xml_strips_xml_1_0_forbidden_noncharacters() -> None:
     assert case_el is not None
     out_el = case_el.find("system-out")
     assert out_el is not None
-    assert out_el.text == "ok-\u00e9---\U0001f600\n"
+    assert out_el.text == "ok-\u00e9----\U0001f600\n"
+    err_el = case_el.find("system-err")
+    assert err_el is not None
+    assert err_el.text == "err--\n"
+    fail_el = case_el.find("failure")
+    assert fail_el is not None
+    assert fail_el.attrib["message"] == "badreason"
+    assert fail_el.text == "out--\n\nerr--"
 
 
 def test_rtest_workflow_env_guard_fails_under_set_e() -> None:
@@ -216,8 +223,8 @@ def test_rtest_workflow_env_guard_fails_under_set_e() -> None:
     guard_lines = [
         line.strip()
         for line in workflow_text.splitlines()
-        if "RATTLE_HOME" in line and "test -n" in line
-        or "YGG_RATTLE_WASM_DIR" in line and "test -n" in line
+        if "test -n" in line
+        and ("RATTLE_HOME" in line or "YGG_RATTLE_WASM_DIR" in line)
     ]
     assert guard_lines, "expected test -n guards in .github/workflows/rtest.yml"
     script = "\n".join(guard_lines) + "\necho REACHED\n"

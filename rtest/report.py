@@ -8,7 +8,9 @@ from pathlib import Path
 
 from .models import SuiteReport, TestResult
 
-_XML_INVALID_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_XML_INVALID_CHARS_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff\ufffe\uffff]"
+)
 
 
 def _xml_safe(text: str) -> str:
