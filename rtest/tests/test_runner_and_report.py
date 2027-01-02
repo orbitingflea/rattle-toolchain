@@ -127,6 +127,200 @@ else:
     assert report.results[0].reason == "timed out"
 
 
+def test_interpret_plain_compile_enforces_timeout_and_fail_fast(
+    tmp_path: Path,
+) -> None:
+    compiled_log = tmp_path / "compiled.log"
+    interpret_ran = tmp_path / "interpret_ran"
+    fake_rattle = _write_executable(
+        tmp_path / "rattle",
+        f"""#!/usr/bin/env python3
+import pathlib, sys, time
+
+args = sys.argv[1:]
+step = args[0]
+out = None
+crate_name = ""
+i = 1
+while i < len(args):
+    if args[i] == "--output":
+        out = pathlib.Path(args[i + 1]); i += 2
+    elif args[i] == "--crate-name":
+        crate_name = args[i + 1]; i += 2
+    elif args[i] in ("--library-crates", "--seed", "--interface", "--codegen-interface"):
+        i += 2
+    else:
+        i += 1
+
+out.parent.mkdir(parents=True, exist_ok=True)
+if step == "mir":
+    tid = out.parent.name
+    with pathlib.Path({str(compiled_log)!r}).open("a", encoding="utf-8") as fh:
+        fh.write(f"{{tid}}\\n")
+    if tid == "0000000000000001":
+        time.sleep(4.0)
+    out.write_text(f"mir:{{crate_name}}\\n", encoding="utf-8")
+elif step == "interpret":
+    pathlib.Path({str(interpret_ran)!r}).write_text("ran", encoding="utf-8")
+    out.write_text("returned 50\\n", encoding="utf-8")
+else:
+    sys.exit(2)
+""",
+    )
+    cases = (
+        TestCase(
+            test_id="0000000000000001", name="demo::slow_plain_mir", expected="pass"
+        ),
+        TestCase(
+            test_id="0000000000000002", name="demo::queued_after", expected="pass"
+        ),
+    )
+    suite = BuiltTestSuite(
+        target=CrateSpec(name="demo", root=tmp_path / "lib.rt"),
+        backend="interpret",
+        cases=cases,
+        has_io_tests=False,
+        work_dir=tmp_path / "work",
+    )
+    env = _make_env(tmp_path, fake_rattle)
+
+    started = time.monotonic()
+    report = execute_test_suite(
+        suite, env, jobs=1, fail_fast=True, timeout_s=0.5, seeds=(0, 1)
+    )
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 2.5
+    assert len(report.results) == 1
+    result = report.results[0]
+    assert result.case.name == "demo::slow_plain_mir"
+    assert result.status == "failed"
+    assert result.reason == "timed out"
+    assert result.harness == "plain"
+    assert result.seed == 0
+    assert not interpret_ran.exists()
+    assert compiled_log.read_text(encoding="utf-8").splitlines() == ["0000000000000001"]
+
+
+def test_interpret_plain_compile_shares_timeout_budget_with_interpret(
+    tmp_path: Path,
+) -> None:
+    fake_rattle = _write_executable(
+        tmp_path / "rattle",
+        r"""#!/usr/bin/env python3
+import pathlib, sys, time
+
+args = sys.argv[1:]
+step = args[0]
+out = None
+crate_name = ""
+i = 1
+while i < len(args):
+    if args[i] == "--output":
+        out = pathlib.Path(args[i + 1]); i += 2
+    elif args[i] == "--crate-name":
+        crate_name = args[i + 1]; i += 2
+    elif args[i] in ("--library-crates", "--seed", "--interface", "--codegen-interface"):
+        i += 2
+    else:
+        i += 1
+
+out.parent.mkdir(parents=True, exist_ok=True)
+if step == "mir":
+    time.sleep(0.35)
+    out.write_text(f"mir:{crate_name}\n", encoding="utf-8")
+elif step == "interpret":
+    time.sleep(0.35)
+    out.write_text("returned 50\n", encoding="utf-8")
+else:
+    sys.exit(2)
+""",
+    )
+    case = TestCase(
+        test_id="0000000000000008", name="demo::shared_plain_budget", expected="pass"
+    )
+    suite = BuiltTestSuite(
+        target=CrateSpec(name="demo", root=tmp_path / "lib.rt"),
+        backend="interpret",
+        cases=(case,),
+        has_io_tests=False,
+        work_dir=tmp_path / "work",
+    )
+    env = _make_env(tmp_path, fake_rattle)
+
+    report = execute_test_suite(suite, env, timeout_s=0.55, seeds=(0,))
+    assert len(report.results) == 1
+    assert report.results[0].status == "failed"
+    assert report.results[0].reason == "timed out"
+    assert report.results[0].harness == "plain"
+
+
+def test_interpret_plain_compile_exhausting_budget_skips_interpret(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    interpret_log = tmp_path / "interpret.log"
+    fake_rattle = _write_executable(
+        tmp_path / "rattle",
+        f"""#!/usr/bin/env python3
+import pathlib, sys
+
+args = sys.argv[1:]
+step = args[0]
+out = None
+crate_name = ""
+seed = ""
+i = 1
+while i < len(args):
+    if args[i] == "--output":
+        out = pathlib.Path(args[i + 1]); i += 2
+    elif args[i] == "--crate-name":
+        crate_name = args[i + 1]; i += 2
+    elif args[i] == "--seed":
+        seed = args[i + 1]; i += 2
+    elif args[i] in ("--library-crates", "--interface", "--codegen-interface"):
+        i += 2
+    else:
+        i += 1
+
+out.parent.mkdir(parents=True, exist_ok=True)
+if step == "mir":
+    out.write_text(f"mir:{{crate_name}}\\n", encoding="utf-8")
+elif step == "interpret":
+    with pathlib.Path({str(interpret_log)!r}).open("a", encoding="utf-8") as fh:
+        fh.write(f"{{seed}}\\n")
+    out.write_text("returned 50\\n", encoding="utf-8")
+else:
+    sys.exit(2)
+""",
+    )
+    ticks = iter([0.0, 10.0, 11.5, 11.6, 20.0, 20.1, 20.2])
+    monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+
+    case = TestCase(
+        test_id="0000000000000009", name="demo::plain_budget_end", expected="pass"
+    )
+    suite = BuiltTestSuite(
+        target=CrateSpec(name="demo", root=tmp_path / "lib.rt"),
+        backend="interpret",
+        cases=(case,),
+        has_io_tests=False,
+        work_dir=tmp_path / "work",
+    )
+    env = _make_env(tmp_path, fake_rattle)
+
+    report = execute_test_suite(suite, env, timeout_s=1.0, seeds=(0, 1))
+    assert len(report.results) == 2
+
+    first, second = report.results
+    assert first.status == "failed"
+    assert first.reason == "timed out"
+    assert first.harness == "plain"
+    assert second.status == "passed"
+    assert second.harness == "plain"
+    assert interpret_log.read_text(encoding="utf-8").splitlines() == ["1"]
+    assert next(ticks, None) is None
+
+
 def test_interpret_io_compile_enforces_remaining_timeout_and_keeps_plain_harness(
     tmp_path: Path,
 ) -> None:
