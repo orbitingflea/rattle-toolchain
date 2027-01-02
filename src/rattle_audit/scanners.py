@@ -20,10 +20,15 @@ _VERDICT_LOGIC_RE = re.compile(r"^axiom\s+([^,\s]+)(?:,\s*in\s+.+)?$")
 _VERDICT_HEADER_RE = re.compile(
     r"^(?:foreign|logic)\s+axioms\s*:?$|^no\s+axioms\.?$|^\(none\)$", re.I
 )
-_RT_SCAN_RE = re.compile(
+_RT_COMMENT_RE = re.compile(
     r"//[^\n]*"
     r"|/\*"
     r'|r(#*)"[\s\S]*?"\1'
+    r'|"(?:\\.|[^"\\])*"'
+    r"|'(?:\\.|[^'\\])'"
+)
+_RT_EXTERN_RE = re.compile(
+    r'r(#*)"[\s\S]*?"\1'
     r'|"(?:\\.|[^"\\])*"'
     r"|'(?:\\.|[^'\\])'"
     r'|\bextern\s*(?:"([^"]*)"\s*)?\{'
@@ -31,7 +36,8 @@ _RT_SCAN_RE = re.compile(
 _ANTT_AXIOM_RE = re.compile(r"^\s*axiom\s+(?:pub\s+)?([^\s:({[]+)")
 _ANTT_PRIM_REF_RE = re.compile(r"\bPrim\.Axiom\.(lem|ac)(?![\w'-])")
 _ANTT_PRIM_IMPORT_RE = re.compile(
-    r"^\s*(?:from\s+Prim\.Axiom\s+use(?:\s+(.*))?|use\s+Prim\.Axiom(?:\.(\S+)|\s+as\s+\S+)?)\s*$"
+    r"^\s*(?:pub\s+)?(?:from\s+Prim\.Axiom\s+use(?:\s+(.*))?"
+    r"|use\s+Prim\.Axiom(?:\.(\S+)|\s+as\s+\S+)?)\s*$"
 )
 _PRIM_STATEMENTS = frozenset({"Lem", "Ac", "PropResizing"})
 
@@ -275,26 +281,40 @@ def _skip_nested_block(text: str, start: int, open_tok: str, close_tok: str) -> 
     return i
 
 
+def _strip_rt_comments(text: str) -> str:
+    out: list[str] = []
+    pos = 0
+    while match := _RT_COMMENT_RE.search(text, pos):
+        out.append(text[pos : match.start()])
+        tok = match.group(0)
+        if tok.startswith("//"):
+            out.append(" ")
+            pos = match.end()
+        elif tok == "/*":
+            end = _skip_nested_block(text, match.end(), "/*", "*/")
+            newlines = text.count("\n", match.start(), end)
+            out.append("\n" * newlines if newlines else " ")
+            pos = end
+        else:
+            out.append(tok)
+            pos = match.end()
+    out.append(text[pos:])
+    return "".join(out)
+
+
 def scan_rattle_rt(path: Path, display: str) -> list[Finding]:
     """Scan a `.rt` file for foreign `extern` blocks."""
-    text = path.read_text(encoding="utf-8", errors="replace")
+    text = _strip_rt_comments(path.read_text(encoding="utf-8", errors="replace"))
     findings: list[Finding] = []
-    pos = 0
-    while match := _RT_SCAN_RE.search(text, pos):
-        tok = match.group(0)
-        if tok == "/*":
-            pos = _skip_nested_block(text, match.end(), "/*", "*/")
+    for match in _RT_EXTERN_RE.finditer(text):
+        if not match.group(0).startswith("extern"):
             continue
-        pos = match.end()
-        if tok.startswith("extern"):
-            abi = match.group(2)
-            if abi != "Rattle":
-                lineno = text.count("\n", 0, match.start()) + 1
-                label = abi or "default"
-                msg = f'Foreign `extern "{label}"` block.'
-                findings.append(
-                    _err("rattle.foreign_extern", display, lineno, label, msg)
-                )
+        abi = match.group(2)
+        if abi != "Rattle":
+            lineno = text.count("\n", 0, match.start()) + 1
+            label = abi or "default"
+            msg = f'Foreign `extern "{label}"` block.'
+            findings.append(_err("rattle.foreign_extern", display, lineno, label, msg))
     return findings
 
 

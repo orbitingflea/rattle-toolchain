@@ -13,7 +13,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="rattle-audit",
         description=(
-            "Audit Rattle BUILD, .rt, .antt, and .verdict.axioms files for soundness "
+            "Audit Rattle BUILD, .rt, .antt, and .axioms files for soundness "
             "escapes, declared axioms, and foreign FFI."
         ),
     )

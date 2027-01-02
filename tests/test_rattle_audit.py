@@ -6,7 +6,7 @@ from rattle_audit.cli import main
 
 
 def test_verdict_axioms_and_parse_error(tmp_path: Path, capsys) -> None:
-    verdict = tmp_path / "prog.verdict.axioms"
+    verdict = tmp_path / "app.bin.axioms"
     verdict.write_text(
         "Foreign axioms:\n"
         "axiom app::ffi::run, of the symbol `run`\n"
@@ -82,7 +82,7 @@ def test_rt_and_antt_scanning_and_symlinks(tmp_path: Path) -> None:
 pub fn esc(c: char) -> bool { c == '\\\\' || c == '\\'' || c == '"' }
 pub fn msg() -> &'static str { "/* not a comment extern \\"C\\" { fn in_str(); }" }
 extern "Rattle" { fn verified_rt(); }
-unsafe extern "C" { safe fn real_ffi(); }
+unsafe extern /* abi */ "C" /* bindings */ { safe fn real_ffi(); }
 """,
         encoding="utf-8",
     )
@@ -92,7 +92,7 @@ unsafe extern "C" { safe fn real_ffi(); }
 {- {- nested -} axiom block_commented -}
 lemma //-mul = ok
 from Prim.Axiom use Lem
-from Prim.Axiom use lem
+pub from Prim.Axiom use lem
 ref = Prim.Axiom.lem' + Prim.Axiom.lemα
 axiom pub my_cheat' : Prop
 axiom foo-bar : Prop
@@ -193,6 +193,22 @@ def test_allowlist_stale_allows_and_error_exits(tmp_path: Path, capsys) -> None:
         ("src/app.verdict.axioms", "app::ffi::inner"),
         ("app.verdict.axioms", "app::ffi::outer"),
     }
+
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    (dir_a / "lib.rt").write_text('extern "C" { fn a(); }\n', encoding="utf-8")
+    (dir_b / "lib.rt").write_text('extern "C" { fn b(); }\n', encoding="utf-8")
+    assert [
+        f.path for f in audit_paths((dir_a, dir_b), exclude=("a/lib.rt",)).findings
+    ] == ["b/lib.rt"]
+    assert [
+        f.path for f in audit_paths((dir_a, dir_b), exclude=("lib.rt",)).findings
+    ] == [
+        "a/lib.rt",
+        "b/lib.rt",
+    ]
 
     (tmp_path / "README.md").write_text("# hi\n", encoding="utf-8")
     assert main([str(tmp_path / "README.md")]) == 2

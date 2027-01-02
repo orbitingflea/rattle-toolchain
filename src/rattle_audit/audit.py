@@ -98,7 +98,7 @@ def _file_kind(path: Path) -> str | None:
         return "rt"
     if path.name.endswith(".antt"):
         return "antt"
-    if path.name.endswith(".verdict.axioms"):
+    if path.name.endswith(".axioms"):
         return "verdict"
     return None
 
@@ -137,7 +137,6 @@ def _collect_files(
         except ValueError:
             shared_base = None
 
-    dir_excludes = (*DEFAULT_DIR_EXCLUDES, *exclude)
     candidates: list[tuple[Path, Path, str]] = []
     seen_paths: set[Path] = set()
     for raw, root in unique:
@@ -146,37 +145,40 @@ def _collect_files(
             if kind is None:
                 raise ValueError(
                     f"Unsupported file type `{raw}`; "
-                    "expected BUILD, .rt, .antt, or .verdict.axioms."
+                    "expected BUILD, .rt, .antt, or .axioms."
                 )
             base = shared_base or root.parent
             rel_p = (
                 root.relative_to(base).as_posix() if base in root.parents else root.name
             )
-            if any(
-                fnmatchcase(root.name, p)
-                or fnmatchcase(rel_p, p)
-                or fnmatchcase(raw.as_posix(), p)
-                for p in exclude
-            ):
+            if any(fnmatchcase(rel_p, p) for p in exclude):
                 continue
             if root not in seen_paths:
                 seen_paths.add(root)
                 candidates.append((root, base, kind))
         else:
             base = shared_base or root
+            root_rel = root.relative_to(base).as_posix() if base in root.parents else ""
+            if root_rel and any(fnmatchcase(root_rel, p) for p in exclude):
+                continue
             real_root = root.resolve()
             for dirpath, dirnames, filenames in os.walk(
                 root, followlinks=False, onerror=_raise_walk_error
             ):
                 cur = Path(dirpath)
-                rel = cur.relative_to(root)
+                rel = (
+                    cur.relative_to(base)
+                    if (cur == base or base in cur.parents)
+                    else cur.relative_to(root)
+                )
                 dirnames[:] = [
                     d
                     for d in sorted(dirnames)
                     if not (cur / d).is_symlink()
+                    and not any(fnmatchcase(d, p) for p in DEFAULT_DIR_EXCLUDES)
                     and not any(
-                        fnmatchcase(d, p) or fnmatchcase((rel / d).as_posix(), p)
-                        for p in dir_excludes
+                        fnmatchcase(d if str(rel) == "." else (rel / d).as_posix(), p)
+                        for p in exclude
                     )
                 ]
                 for fname in sorted(filenames):
@@ -189,9 +191,7 @@ def _collect_files(
                     rel_p = fname if str(rel) == "." else (rel / fname).as_posix()
                     if kind is None or not _is_contained_file(fpath, real_root):
                         continue
-                    if any(
-                        fnmatchcase(fname, p) or fnmatchcase(rel_p, p) for p in exclude
-                    ):
+                    if any(fnmatchcase(rel_p, p) for p in exclude):
                         continue
                     if fpath not in seen_paths:
                         seen_paths.add(fpath)
@@ -216,7 +216,7 @@ def audit_paths(
     allows: tuple[AllowRule, ...] = (),
     exclude: tuple[str, ...] = (),
 ) -> AuditReport:
-    """Audit BUILD, `.rt`, `.antt`, and `.verdict.axioms` files under `paths`."""
+    """Audit BUILD, `.rt`, `.antt`, and `.axioms` files under `paths`."""
     raw_findings: list[Finding] = []
     collected = _collect_files(paths, exclude)
 
