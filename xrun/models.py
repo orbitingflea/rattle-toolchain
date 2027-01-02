@@ -12,6 +12,7 @@ OutcomeKind = Literal[
     "exit",
     "abort",
     "trap",
+    "signal",
     "fault",
     "deadlock",
     "compile_error",
@@ -38,6 +39,8 @@ class RunResult:
     run_ms: float
     missing: tuple[MissingCapability, ...] = ()
     seed: int | None = None
+    raw_stdout: bytes | None = None
+    raw_stderr: bytes | None = None
 
 
 @dataclass(frozen=True)
@@ -94,16 +97,16 @@ def classify_process_exit(returncode: int) -> tuple[OutcomeKind, int]:
     if returncode in (133, -int(signal.SIGTRAP)):
         return ("trap", 133)
     if returncode < 0:
-        return ("exit", 128 + abs(returncode))
+        return ("signal", 128 + abs(returncode))
     return ("exit", returncode)
 
 
-def decode_timeout_stream(data: bytes | str | None) -> str:
+def decode_output_bytes(data: bytes | str | None) -> tuple[str, bytes]:
     if data is None:
-        return ""
+        return "", b""
     if isinstance(data, bytes):
-        return data.decode("utf-8", errors="replace")
-    return data
+        return data.decode("utf-8", errors="replace"), data
+    return data, data.encode("utf-8")
 
 
 def run_checked(

@@ -176,6 +176,21 @@ def test_wasm_rejects_nested_deps_and_unsupported_options(
     assert res_flat.kind == "compile_error"
     assert "cannot build it as 'flat_pkg'" in res_flat.detail
 
+    alt_bin = tmp_path / "alt-rattle"
+    alt_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    alt_bin.chmod(0o755)
+    override_paths = fake_toolchain.__class__(
+        rattle_home=fake_toolchain.rattle_home,
+        rattle_bin=alt_bin,
+        library_dir=fake_toolchain.library_dir,
+        wasm_dir=fake_toolchain.wasm_dir,
+        wasm_cli=fake_toolchain.wasm_cli,
+        cache_dir=fake_toolchain.cache_dir,
+    )
+    res_override = run_wasm(override_paths, simple_graph)
+    assert res_override.kind == "compile_error"
+    assert "overridden compiler" in res_override.detail
+
     no_wasm = fake_toolchain.__class__(
         rattle_home=fake_toolchain.rattle_home,
         rattle_bin=fake_toolchain.rattle_bin,

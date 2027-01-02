@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -14,7 +15,7 @@ from xrun.diff import (
     report_to_dict,
     result_to_dict,
 )
-from xrun.env import ToolchainError, ToolchainPaths, resolve_toolchain
+from xrun.env import ToolchainError, ToolchainPaths, require_wasm, resolve_toolchain
 from xrun.graph import CrateOptions, parse_dep_spec, resolve_crate_graph
 from xrun.models import CompileFailure, RunResult
 from xrun.native import build_native, list_tests, run_interpret, run_native
@@ -411,6 +412,8 @@ def _cmd_diff(
             "`rattle interpret` does not accept program arguments; "
             "use --backends native,wasm when passing program arguments"
         )
+    if "wasm" in backends:
+        require_wasm(paths)
 
     results: list[RunResult] = []
     for backend in backends:
@@ -564,6 +567,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "cache":
             return _cmd_cache(paths, args)
         parser.error(f"Unknown command: {args.command}")
+    except subprocess.TimeoutExpired as exc:
+        print(f"error: command timed out after {exc.timeout}s", file=sys.stderr)
+        return 1
     except CompileFailure as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

@@ -126,6 +126,51 @@ def test_cli_rejects_args_with_interpret_and_handles_run_and_cache(
     assert bad_err.count("synthetic compile failure") == 1
     assert bad_err.startswith("rattle-xrun [native] compile_error:\n")
 
+    assert (
+        main(
+            [
+                "--rattle-home",
+                str(fake_toolchain.rattle_home),
+                "--cache-dir",
+                str(fake_toolchain.cache_dir),
+                "diff",
+                str(prog),
+            ]
+        )
+        == 2
+    )
+    assert "ygg-rattle-wasm is not configured" in capsys.readouterr().err
+
+
+def test_compare_results_distinguishes_signals_and_raw_bytes() -> None:
+    sig_native = RunResult(
+        "native", "signal", 139, "", "", "killed by signal 11", 5.0, 1.0
+    )
+    exit_interp = RunResult(
+        "interpret", "exit", 139, "", "", "exited with status 139", 5.0, 1.0
+    )
+    rep_sig = compare_results("crash.rt", [sig_native, exit_interp])
+    assert not rep_sig.passed
+    assert [d.kind for d in rep_sig.discrepancies] == ["outcome_mismatch"]
+
+    crlf = RunResult(
+        "native", "ok", 0, "a\r\n", "", "exit 0", 5.0, 1.0, raw_stdout=b"a\r\n"
+    )
+    lf = RunResult("wasm", "ok", 0, "a\n", "", "exit 0", 5.0, 1.0, raw_stdout=b"a\n")
+    rep_eol = compare_results("eol.rt", [crlf, lf])
+    assert not rep_eol.passed
+    assert [d.kind for d in rep_eol.discrepancies] == ["stdout_mismatch"]
+
+    bad_a = RunResult(
+        "native", "ok", 0, "\ufffd", "", "exit 0", 5.0, 1.0, raw_stdout=b"\xff"
+    )
+    bad_b = RunResult(
+        "wasm", "ok", 0, "\ufffd", "", "exit 0", 5.0, 1.0, raw_stdout=b"\xfe"
+    )
+    rep_raw = compare_results("bin.rt", [bad_a, bad_b])
+    assert not rep_raw.passed
+    assert [d.kind for d in rep_raw.discrepancies] == ["stdout_mismatch"]
+
 
 def test_live_end_to_end_when_real_toolchain_present(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]

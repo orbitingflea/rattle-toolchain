@@ -25,7 +25,7 @@ from xrun.models import (
     RunResult,
     TestEntry,
     classify_process_exit,
-    decode_timeout_stream,
+    decode_output_bytes,
     parse_interpreter_outcome,
     run_checked,
 )
@@ -136,6 +136,7 @@ def build_native(
         need_objects=True,
         profile=profile,
         max_type_depth=options.max_type_depth,
+        timeout=timeout,
     )
     output_path = output.expanduser().resolve()
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -291,20 +292,23 @@ def run_native(
                 executable=str(binary),
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
-                text=True,
                 check=False,
                 timeout=run_timeout,
             )
         except subprocess.TimeoutExpired as exc:
+            out_str, out_raw = decode_output_bytes(exc.stdout)
+            err_str, err_raw = decode_output_bytes(exc.stderr)
             return RunResult(
                 backend=backend_name,
                 kind="timeout",
                 exit_code=None,
-                stdout=decode_timeout_stream(exc.stdout),
-                stderr=decode_timeout_stream(exc.stderr),
+                stdout=out_str,
+                stderr=err_str,
                 detail=f"timed out after {run_timeout}s",
                 compile_ms=compile_ms,
                 run_ms=(time.monotonic() - run_t0) * 1000.0,
+                raw_stdout=out_raw,
+                raw_stderr=err_raw,
             )
 
         run_ms = (time.monotonic() - run_t0) * 1000.0
@@ -314,15 +318,21 @@ def run_native(
             detail = "aborted (SIGILL / 132)"
         elif kind == "trap":
             detail = "trapped (SIGTRAP / 133)"
+        elif kind == "signal":
+            detail = f"killed by signal {abs(proc.returncode)} ({normalized_code})"
+        out_str, out_raw = decode_output_bytes(proc.stdout)
+        err_str, err_raw = decode_output_bytes(proc.stderr)
         return RunResult(
             backend=backend_name,
             kind=kind,
             exit_code=normalized_code,
-            stdout=proc.stdout,
-            stderr=proc.stderr,
+            stdout=out_str,
+            stderr=err_str,
             detail=detail,
             compile_ms=compile_ms,
             run_ms=run_ms,
+            raw_stdout=out_raw,
+            raw_stderr=err_raw,
         )
 
 
@@ -342,7 +352,10 @@ def run_interpret(
     t0 = time.monotonic()
     try:
         stdlib = ensure_stdlib(
-            paths, need_mir=True, max_type_depth=options.max_type_depth
+            paths,
+            need_mir=True,
+            max_type_depth=options.max_type_depth,
+            timeout=compile_timeout,
         )
     except ToolchainError as exc:
         return RunResult(
@@ -352,6 +365,18 @@ def run_interpret(
             stdout="",
             stderr=str(exc),
             detail=str(exc),
+            compile_ms=(time.monotonic() - t0) * 1000.0,
+            run_ms=0.0,
+            seed=seed,
+        )
+    except subprocess.TimeoutExpired:
+        return RunResult(
+            backend=backend_name,
+            kind="timeout",
+            exit_code=None,
+            stdout="",
+            stderr="stdlib MIR compilation timed out",
+            detail="stdlib MIR compilation timed out",
             compile_ms=(time.monotonic() - t0) * 1000.0,
             run_ms=0.0,
             seed=seed,
@@ -446,38 +471,43 @@ def run_interpret(
                 interp_cmd,
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
-                text=True,
                 check=False,
                 timeout=run_timeout,
             )
         except subprocess.TimeoutExpired as exc:
+            out_str, out_raw = decode_output_bytes(exc.stdout)
+            err_str, err_raw = decode_output_bytes(exc.stderr)
             return RunResult(
                 backend=backend_name,
                 kind="timeout",
                 exit_code=None,
-                stdout=decode_timeout_stream(exc.stdout),
-                stderr=decode_timeout_stream(exc.stderr),
+                stdout=out_str,
+                stderr=err_str,
                 detail=f"timed out after {run_timeout}s",
                 compile_ms=compile_ms,
                 run_ms=(time.monotonic() - run_t0) * 1000.0,
                 seed=seed,
+                raw_stdout=out_raw,
+                raw_stderr=err_raw,
             )
 
         run_ms = (time.monotonic() - run_t0) * 1000.0
+        out_str, out_raw = decode_output_bytes(proc.stdout)
+        err_str, err_raw = decode_output_bytes(proc.stderr)
         if proc.returncode != 0:
-            err = (
-                proc.stderr.strip() or f"rattle interpret exited with {proc.returncode}"
-            )
+            err = err_str.strip() or f"rattle interpret exited with {proc.returncode}"
             return RunResult(
                 backend=backend_name,
                 kind="error",
                 exit_code=proc.returncode,
-                stdout=proc.stdout,
-                stderr=proc.stderr,
+                stdout=out_str,
+                stderr=err_str,
                 detail=err,
                 compile_ms=compile_ms,
                 run_ms=run_ms,
                 seed=seed,
+                raw_stdout=out_raw,
+                raw_stderr=err_raw,
             )
 
         if not outcome_path.is_file():
@@ -485,12 +515,14 @@ def run_interpret(
                 backend=backend_name,
                 kind="error",
                 exit_code=None,
-                stdout=proc.stdout,
-                stderr=proc.stderr,
+                stdout=out_str,
+                stderr=err_str,
                 detail="rattle interpret did not write an outcome file",
                 compile_ms=compile_ms,
                 run_ms=run_ms,
                 seed=seed,
+                raw_stdout=out_raw,
+                raw_stderr=err_raw,
             )
 
         outcome_text = outcome_path.read_text(encoding="utf-8", errors="replace")
@@ -499,12 +531,14 @@ def run_interpret(
             backend=backend_name,
             kind=kind,
             exit_code=code,
-            stdout=proc.stdout,
-            stderr=proc.stderr,
+            stdout=out_str,
+            stderr=err_str,
             detail=detail,
             compile_ms=compile_ms,
             run_ms=run_ms,
             seed=seed,
+            raw_stdout=out_raw,
+            raw_stderr=err_raw,
         )
 
 
@@ -516,7 +550,9 @@ def list_tests(
     timeout: float = 60.0,
 ) -> list[TestEntry]:
     """Discover #[test] functions in the entry crate via `rattle test-list --tests`."""
-    stdlib = ensure_stdlib(paths, max_type_depth=options.max_type_depth)
+    stdlib = ensure_stdlib(
+        paths, max_type_depth=options.max_type_depth, timeout=timeout
+    )
     opt_flags = option_flags(options, include_threads=True)
 
     with tempfile.TemporaryDirectory(prefix="rattle-xrun-tests-") as tmp:

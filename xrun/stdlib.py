@@ -79,13 +79,20 @@ def file_lock(lock_path: Path) -> Iterator[None]:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
-def _run_rattle(paths: ToolchainPaths, args: list[str], *, step_label: str) -> None:
+def _run_rattle(
+    paths: ToolchainPaths,
+    args: list[str],
+    *,
+    step_label: str,
+    timeout: float,
+) -> None:
     proc = subprocess.run(
         [str(paths.rattle_bin), *args],
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         check=False,
+        timeout=timeout,
     )
     if proc.returncode != 0:
         detail = (
@@ -109,6 +116,7 @@ def _ensure_interfaces(
     root: Path,
     *,
     max_type_depth: int | None,
+    timeout: float,
 ) -> tuple[dict[str, Path], dict[str, Path]]:
     interfaces = {crate: root / f"{crate}.rti" for crate in STDLIB_CRATES}
     codegen_interfaces = {crate: root / f"{crate}.rtc" for crate in STDLIB_CRATES}
@@ -143,7 +151,7 @@ def _ensure_interfaces(
                     ]
                 )
             cmd.append(str(paths.library_dir / crate / "src" / "lib.rt"))
-            _run_rattle(paths, cmd, step_label=f"interface({crate})")
+            _run_rattle(paths, cmd, step_label=f"interface({crate})", timeout=timeout)
 
         for crate in STDLIB_CRATES:
             os.replace(stage / f"{crate}.rti", interfaces[crate])
@@ -163,6 +171,7 @@ def _ensure_bodies_and_objects(
     *,
     profile: StdlibProfile,
     max_type_depth: int | None,
+    timeout: float,
 ) -> tuple[dict[str, Path], dict[str, Path]]:
     bodies = {crate: root / f"{crate}.rtb" for crate in STDLIB_CRATES}
     exports = {crate: root / f"{crate}.rtg" for crate in STDLIB_CRATES}
@@ -193,7 +202,7 @@ def _ensure_bodies_and_objects(
                         ]
                     )
                 cmd.append(str(paths.library_dir / crate / "src" / "lib.rt"))
-                _run_rattle(paths, cmd, step_label=f"bodies({crate})")
+                _run_rattle(paths, cmd, step_label=f"bodies({crate})", timeout=timeout)
 
             for crate in STDLIB_CRATES:
                 os.replace(stage / f"{crate}.rtb", bodies[crate])
@@ -223,7 +232,9 @@ def _ensure_bodies_and_objects(
                 cmd.append(str(bodies[crate]))
                 for dep in STDLIB_DEPS[crate]:
                     cmd.append(str(exports[dep]))
-                _run_rattle(paths, cmd, step_label=f"object({crate},{profile})")
+                _run_rattle(
+                    paths, cmd, step_label=f"object({crate},{profile})", timeout=timeout
+                )
 
             for crate in STDLIB_CRATES:
                 os.replace(stage / f"{crate}.o", objects[crate])
@@ -241,6 +252,7 @@ def _ensure_mirs(
     codegen_interfaces: dict[str, Path],
     *,
     max_type_depth: int | None,
+    timeout: float,
 ) -> dict[str, Path]:
     mirs = {crate: root / f"{crate}.mir" for crate in STDLIB_CRATES}
     marker = root / ".mir.done"
@@ -270,7 +282,7 @@ def _ensure_mirs(
                     ]
                 )
             cmd.append(str(paths.library_dir / crate / "src" / "lib.rt"))
-            _run_rattle(paths, cmd, step_label=f"mir({crate})")
+            _run_rattle(paths, cmd, step_label=f"mir({crate})", timeout=timeout)
 
         for crate in STDLIB_CRATES:
             os.replace(stage / f"{crate}.mir", mirs[crate])
@@ -288,6 +300,7 @@ def ensure_stdlib(
     need_mir: bool = False,
     profile: StdlibProfile = "dev",
     max_type_depth: int | None = None,
+    timeout: float = 120.0,
 ) -> StdlibArtifacts:
     """Materialize requested stdlib artifacts in the content-addressed cache."""
     cache_key = compute_stdlib_cache_key(paths, max_type_depth=max_type_depth)
@@ -296,7 +309,7 @@ def ensure_stdlib(
 
     with file_lock(lock_path):
         interfaces, codegen_interfaces = _ensure_interfaces(
-            paths, root, max_type_depth=max_type_depth
+            paths, root, max_type_depth=max_type_depth, timeout=timeout
         )
         exports: dict[str, Path] = {}
         objects: dict[str, Path] = {}
@@ -309,6 +322,7 @@ def ensure_stdlib(
                 codegen_interfaces,
                 profile=profile,
                 max_type_depth=max_type_depth,
+                timeout=timeout,
             )
         if need_mir:
             mirs = _ensure_mirs(
@@ -317,6 +331,7 @@ def ensure_stdlib(
                 interfaces,
                 codegen_interfaces,
                 max_type_depth=max_type_depth,
+                timeout=timeout,
             )
 
     return StdlibArtifacts(

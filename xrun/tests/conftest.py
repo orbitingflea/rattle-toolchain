@@ -249,7 +249,15 @@ export async function run(bytes, { args = ["program"] } = {}) {
 
 
 @pytest.fixture()
-def fake_toolchain(tmp_path: Path) -> ToolchainPaths:
+def fake_toolchain(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ToolchainPaths:
+    for var in (
+        "RATTLE_HOME",
+        "RATTLE_COMPILER",
+        "YGG_RATTLE_WASM_DIR",
+        "YGG_RATTLE_WASM_CLI",
+        "RATTLE_XRUN_CACHE",
+    ):
+        monkeypatch.delenv(var, raising=False)
     rattle_home = tmp_path / "rattle"
     rattle_bin = rattle_home / "build" / "rattle"
     rattle_bin.parent.mkdir(parents=True, exist_ok=True)

@@ -27,17 +27,29 @@ class DiffReport:
         return not self.discrepancies
 
 
-def _text_diff(left_label: str, left: str, right_label: str, right: str) -> str:
-    diff_lines = difflib.unified_diff(
-        left.splitlines(keepends=True),
-        right.splitlines(keepends=True),
-        fromfile=left_label,
-        tofile=right_label,
-    )
-    rendered = "".join(diff_lines).strip()
-    if rendered:
-        return rendered
-    return f"{left_label}={left!r}\n{right_label}={right!r}"
+def _stream_bytes(text: str, raw: bytes | None) -> bytes:
+    return raw if raw is not None else text.encode("utf-8")
+
+
+def _stream_diff(
+    left_label: str,
+    left_text: str,
+    left_raw: bytes,
+    right_label: str,
+    right_text: str,
+    right_raw: bytes,
+) -> str:
+    if left_text != right_text:
+        diff_lines = difflib.unified_diff(
+            left_text.splitlines(keepends=True),
+            right_text.splitlines(keepends=True),
+            fromfile=left_label,
+            tofile=right_label,
+        )
+        rendered = "".join(diff_lines).strip()
+        if rendered:
+            return rendered
+    return f"{left_label}={left_raw!r}\n{right_label}={right_raw!r}"
 
 
 def compare_results(source: str, results: Sequence[RunResult]) -> DiffReport:
@@ -88,11 +100,15 @@ def compare_results(source: str, results: Sequence[RunResult]) -> DiffReport:
             )
 
     comparable = [
-        res for res in result_tuple if res.kind in ("ok", "exit", "abort", "trap")
+        res
+        for res in result_tuple
+        if res.kind in ("ok", "exit", "abort", "trap", "signal")
     ]
     if len(comparable) >= 2:
         baseline = comparable[0]
         base_sig = (baseline.kind, baseline.exit_code)
+        base_out = _stream_bytes(baseline.stdout, baseline.raw_stdout)
+        base_err = _stream_bytes(baseline.stderr, baseline.raw_stderr)
         for other in comparable[1:]:
             other_sig = (other.kind, other.exit_code)
             if other_sig != base_sig:
@@ -107,29 +123,35 @@ def compare_results(source: str, results: Sequence[RunResult]) -> DiffReport:
                         details=f"{baseline.backend}: {baseline.detail}\n{other.backend}: {other.detail}",
                     )
                 )
-            if other.stdout != baseline.stdout:
+            other_out = _stream_bytes(other.stdout, other.raw_stdout)
+            if other_out != base_out:
                 discrepancies.append(
                     Discrepancy(
                         kind="stdout_mismatch",
                         summary=f"stdout mismatch between {baseline.backend} and {other.backend}",
-                        details=_text_diff(
+                        details=_stream_diff(
                             f"{baseline.backend}:stdout",
                             baseline.stdout,
+                            base_out,
                             f"{other.backend}:stdout",
                             other.stdout,
+                            other_out,
                         ),
                     )
                 )
-            if other.stderr != baseline.stderr:
+            other_err = _stream_bytes(other.stderr, other.raw_stderr)
+            if other_err != base_err:
                 discrepancies.append(
                     Discrepancy(
                         kind="stderr_mismatch",
                         summary=f"stderr mismatch between {baseline.backend} and {other.backend}",
-                        details=_text_diff(
+                        details=_stream_diff(
                             f"{baseline.backend}:stderr",
                             baseline.stderr,
+                            base_err,
                             f"{other.backend}:stderr",
                             other.stderr,
+                            other_err,
                         ),
                     )
                 )

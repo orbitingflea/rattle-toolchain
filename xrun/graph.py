@@ -111,6 +111,11 @@ def resolve_crate_graph(
 
     by_name: dict[str, CrateSpec] = {}
     for dep in deps:
+        validate_crate_name(dep.name)
+        if dep.name in STDLIB_CRATES:
+            raise ValueError(
+                f"Dependency crate cannot reuse standard library name: {dep.name!r}"
+            )
         if dep.name in by_name:
             raise ValueError(f"Duplicate dependency crate name: {dep.name!r}")
         if dep.name == resolved_entry_name:

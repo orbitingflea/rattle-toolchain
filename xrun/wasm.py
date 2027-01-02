@@ -19,7 +19,7 @@ from xrun.models import (
     MissingCapability,
     RunResult,
     classify_process_exit,
-    decode_timeout_stream,
+    decode_output_bytes,
     run_checked,
 )
 from xrun.stdlib import file_lock
@@ -62,7 +62,15 @@ def _ygg_derived_crate_name(source: Path) -> str:
     return own.replace("-", "_")
 
 
-def _validate_wasm_graph(graph: Sequence[CrateSpec], options: CrateOptions) -> None:
+def _validate_wasm_graph(
+    paths: ToolchainPaths, graph: Sequence[CrateSpec], options: CrateOptions
+) -> None:
+    expected_compiler = (paths.rattle_home / "build" / "rattle").resolve()
+    if paths.rattle_bin != expected_compiler:
+        raise ToolchainError(
+            f"WebAssembly backend (ygg-rattle-wasm) always invokes {expected_compiler} "
+            f"under RATTLE_HOME and cannot use overridden compiler {paths.rattle_bin}"
+        )
     entry = graph[-1]
     wasm_name = _ygg_derived_crate_name(entry.root)
     if wasm_name != entry.name:
@@ -103,7 +111,7 @@ def build_wasm(
 ) -> tuple[float, tuple[MissingCapability, ...]]:
     """Compile graph to a WebAssembly module using ygg-rattle-wasm."""
     wasm_dir, wasm_cli, node_bin = require_wasm(paths)
-    _validate_wasm_graph(graph, options)
+    _validate_wasm_graph(paths, graph, options)
 
     output_path = output.expanduser().resolve()
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -206,21 +214,24 @@ def run_wasm(
                 ],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
-                text=True,
                 check=False,
                 timeout=run_timeout,
             )
         except subprocess.TimeoutExpired as exc:
+            out_str, out_raw = decode_output_bytes(exc.stdout)
+            err_str, err_raw = decode_output_bytes(exc.stderr)
             return RunResult(
                 backend="wasm",
                 kind="timeout",
                 exit_code=None,
-                stdout=decode_timeout_stream(exc.stdout),
-                stderr=decode_timeout_stream(exc.stderr),
+                stdout=out_str,
+                stderr=err_str,
                 detail=f"timed out after {run_timeout}s",
                 compile_ms=compile_ms,
                 run_ms=(time.monotonic() - run_t0) * 1000.0,
                 missing=missing,
+                raw_stdout=out_raw,
+                raw_stderr=err_raw,
             )
 
         run_ms = (time.monotonic() - run_t0) * 1000.0
@@ -230,14 +241,20 @@ def run_wasm(
             detail = "aborted (132)"
         elif kind == "trap":
             detail = "overflowed/trapped (133)"
+        elif kind == "signal":
+            detail = f"killed by signal {abs(proc.returncode)} ({normalized_code})"
+        out_str, out_raw = decode_output_bytes(proc.stdout)
+        err_str, err_raw = decode_output_bytes(proc.stderr)
         return RunResult(
             backend="wasm",
             kind=kind,
             exit_code=normalized_code,
-            stdout=proc.stdout,
-            stderr=proc.stderr,
+            stdout=out_str,
+            stderr=err_str,
             detail=detail,
             compile_ms=compile_ms,
             run_ms=run_ms,
             missing=missing,
+            raw_stdout=out_raw,
+            raw_stderr=err_raw,
         )
