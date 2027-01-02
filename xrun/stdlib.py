@@ -315,7 +315,7 @@ def _has_valid_cache_marker(stdlib_root: Path) -> bool:
         st = os.lstat(marker)
     except OSError:
         return False
-    if not stat.S_ISREG(st.st_mode):
+    if not stat.S_ISREG(st.st_mode) or st.st_size != len(CACHE_MARKER_BYTES):
         return False
     try:
         return marker.read_bytes() == CACHE_MARKER_BYTES
@@ -461,8 +461,9 @@ def use_stdlib(
                     profile=profile,
                 )
                 if artifacts is None:
-                    _validate_cache_root(stdlib_root)
-                    if not _has_valid_cache_marker(stdlib_root):
+                    if stdlib_root.is_symlink() or not _has_valid_cache_marker(
+                        stdlib_root
+                    ):
                         init_wait = remaining_timeout(
                             deadline, timeout, ["flock", str(init_lock)]
                         )

@@ -36,11 +36,17 @@ def file_lock(
     """Acquire an advisory flock on lock_path, optionally bounded by timeout."""
     try:
         lock_path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(
-            lock_path,
-            os.O_CREAT | os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK,
-            0o644,
-        )
+        try:
+            fd = os.open(
+                lock_path,
+                os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | os.O_NONBLOCK,
+                0o644,
+            )
+        except PermissionError:
+            fd = os.open(
+                lock_path,
+                os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK,
+            )
     except OSError as exc:
         raise ToolchainError(f"Cannot open lock file {lock_path}: {exc}") from exc
     mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX

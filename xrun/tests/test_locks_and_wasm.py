@@ -548,7 +548,9 @@ def test_readonly_wasm_dir_and_marker_permissions_and_symlink_cache(
 ) -> None:
     ensure_stdlib(fake_toolchain)
     marker = fake_toolchain.cache_dir / "stdlib" / CACHE_MARKER_NAME
-    assert stat.S_IMODE(marker.stat().st_mode) & stat.S_IROTH
+    probe = tmp_path / "umask-probe"
+    probe.write_bytes(b"")
+    assert stat.S_IMODE(marker.stat().st_mode) == stat.S_IMODE(probe.stat().st_mode)
 
     target_dir = tmp_path / "real-stdlib"
     target_dir.mkdir()
