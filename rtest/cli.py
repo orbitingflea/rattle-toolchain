@@ -303,8 +303,10 @@ def _cmd_list(args: argparse.Namespace) -> int:
         source_dir=args.source_dir,
         base_url=args.base_url,
     )
-    stdlib = ensure_stdlib_artifacts(env, tier="interface")
-    with tempfile.TemporaryDirectory(prefix="rattle-test-list-") as tmp:
+    with (
+        ensure_stdlib_artifacts(env, tier="interface") as stdlib,
+        tempfile.TemporaryDirectory(prefix="rattle-test-list-") as tmp,
+    ):
         suite = build_test_suite(
             env, stdlib, target, user_deps, backend="list", work_dir=Path(tmp)
         )
@@ -367,8 +369,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
     build_started = time.monotonic()
     tier: CacheTier = backend
-    stdlib = ensure_stdlib_artifacts(env, tier=tier)
-    with tempfile.TemporaryDirectory(prefix="rattle-test-run-") as tmp:
+    with (
+        ensure_stdlib_artifacts(env, tier=tier) as stdlib,
+        tempfile.TemporaryDirectory(prefix="rattle-test-run-") as tmp,
+    ):
         suite = build_test_suite(
             env,
             stdlib,
@@ -425,24 +429,24 @@ def _cmd_cache(args: argparse.Namespace) -> int:
             source_dir=args.source_dir,
             base_url=args.base_url,
         )
-        stdlib = ensure_stdlib_artifacts(env, tier=backend)
+        with ensure_stdlib_artifacts(env, tier=backend) as stdlib:
+            cache_key = stdlib.cache_key
+            cache_root = stdlib.cache_root
         elapsed = time.monotonic() - started
         if args.json:
             print(
                 json.dumps(
                     {
                         "backend": backend,
-                        "cache_key": stdlib.cache_key,
-                        "cache_root": str(stdlib.cache_root),
+                        "cache_key": cache_key,
+                        "cache_root": str(cache_root),
                         "duration_s": round(elapsed, 6),
                     },
                     indent=2,
                 )
             )
         else:
-            print(
-                f"warmed stdlib cache ({backend}) at {stdlib.cache_root} in {elapsed:.2f}s"
-            )
+            print(f"warmed stdlib cache ({backend}) at {cache_root} in {elapsed:.2f}s")
         return 0
     raise RTestError(f"Unknown cache command: {args.cache_command}")
 

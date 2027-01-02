@@ -5,10 +5,12 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import os
+import re
 import shutil
+import stat
 import subprocess
 import threading
-from collections.abc import Iterator, Sequence
+from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,6 +23,9 @@ CacheTier = Literal["interface", "native", "native-o3", "interpret", "wasm"]
 
 _HASH_CHUNK_BYTES = 1 << 20
 _SOURCE_SUFFIXES = (".rt", ".rs")
+_CACHE_ENTRY_MARKER = ".rtest-stdlib-cache"
+_CACHE_ENTRY_MARKER_CONTENT = "rtest-stdlib-v1\n"
+_CACHE_KEY_RE = re.compile(r"^[0-9a-f]{32}$")
 
 
 @dataclass(frozen=True)
@@ -47,15 +52,19 @@ class StdlibArtifacts:
 
 
 @contextmanager
-def _exclusive_lock(lock_path: Path) -> Iterator[None]:
+def _file_lock(lock_path: Path, *, shared: bool = False) -> Generator[None, None, None]:
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o644)
+    mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+    locked = False
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        fcntl.flock(fd, mode)
+        locked = True
         yield
     finally:
         try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            if locked:
+                fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
             os.close(fd)
 
@@ -66,6 +75,35 @@ def _hash_file_into(digest: hashlib._Hash, path: Path) -> None:
             digest.update(chunk)
 
 
+def _collect_source_files(src_dir: Path) -> list[Path]:
+    files: list[Path] = []
+    if not src_dir.is_dir():
+        return files
+    root_stat = os.stat(src_dir)
+    root_id = (root_stat.st_dev, root_stat.st_ino)
+
+    def _walk(directory: Path, ancestors: frozenset[tuple[int, int]]) -> None:
+        with os.scandir(directory) as entries:
+            sorted_entries = sorted(entries, key=lambda entry: entry.name)
+        for entry in sorted_entries:
+            entry_path = Path(entry.path)
+            try:
+                st = entry.stat(follow_symlinks=True)
+            except OSError:
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                dir_id = (st.st_dev, st.st_ino)
+                if dir_id in ancestors:
+                    continue
+                _walk(entry_path, ancestors | {dir_id})
+            elif stat.S_ISREG(st.st_mode) and entry_path.suffix in _SOURCE_SUFFIXES:
+                files.append(entry_path)
+
+    _walk(src_dir, frozenset({root_id}))
+    files.sort(key=lambda p: p.relative_to(src_dir).as_posix())
+    return files
+
+
 def compute_stdlib_cache_key(rattle_home: Path, rattle_bin: Path) -> str:
     """Compute a content hash of the compiler binary and all standard library sources."""
     digest = hashlib.sha256()
@@ -74,11 +112,7 @@ def compute_stdlib_cache_key(rattle_home: Path, rattle_bin: Path) -> str:
     digest.update(b"\0")
     for crate_name, _ in STDLIB_DAG:
         src_dir = rattle_home / "library" / crate_name / "src"
-        files = sorted(
-            p
-            for p in src_dir.rglob("*")
-            if p.is_file() and p.suffix in _SOURCE_SUFFIXES
-        )
+        files = _collect_source_files(src_dir)
         digest.update(crate_name.encode("utf-8"))
         digest.update(b"\0")
         for src_file in files:
@@ -123,11 +157,44 @@ def _run_rattle_step(rattle_bin: Path, args: Sequence[str], *, label: str) -> No
         raise RTestError(f"rattle {label} failed:\n{detail}")
 
 
-def ensure_stdlib_artifacts(env: ToolchainEnv, *, tier: CacheTier) -> StdlibArtifacts:
-    """Build and cache standard library artifacts required for the selected backend tier."""
-    key = compute_stdlib_cache_key(env.rattle_home, env.rattle_bin)
-    cache_root = env.build_cache_dir / "stdlib" / key
-    lock_path = env.build_cache_dir / "locks" / f"stdlib-{key}.lock"
+def _ensure_not_symlink_dir(path: Path, *, verb: str, label: str) -> None:
+    if path.is_symlink():
+        raise RTestError(f"Refusing to {verb} symbolic link {label}: {path}")
+    if path.exists() and not path.is_dir():
+        raise RTestError(f"Refusing to {verb} non-directory {label}: {path}")
+
+
+def _has_valid_marker(cache_root: Path) -> bool:
+    marker = cache_root / _CACHE_ENTRY_MARKER
+    if marker.is_symlink() or not marker.is_file():
+        return False
+    try:
+        return marker.read_text(encoding="utf-8") == _CACHE_ENTRY_MARKER_CONTENT
+    except OSError:
+        return False
+
+
+def _is_cache_entry(entry: Path) -> bool:
+    if entry.is_symlink() or not entry.is_dir():
+        return False
+    if not _CACHE_KEY_RE.fullmatch(entry.name):
+        return False
+    return _has_valid_marker(entry)
+
+
+def _try_load_cached_artifacts(
+    cache_root: Path,
+    key: str,
+    tier: CacheTier,
+    *,
+    runtime_rt: Path | None,
+) -> StdlibArtifacts | None:
+    if not _is_cache_entry(cache_root):
+        return None
+
+    need_native = tier in ("native", "native-o3")
+    need_mir = tier in ("interpret", "wasm")
+    opt_dir = "o3" if tier == "native-o3" else "dev"
 
     interfaces: dict[str, Path] = {}
     codegen_interfaces: dict[str, Path] = {}
@@ -136,184 +203,35 @@ def ensure_stdlib_artifacts(env: ToolchainEnv, *, tier: CacheTier) -> StdlibArti
     mirs: dict[str, Path] = {}
     ygg_runtime_mir: Path | None = None
 
-    need_native = tier in ("native", "native-o3")
-    need_mir = tier in ("interpret", "wasm")
-    opt_dir = "o3" if tier == "native-o3" else "dev"
+    for crate_name, _ in STDLIB_DAG:
+        rti = cache_root / f"{crate_name}.rti"
+        rtc = cache_root / f"{crate_name}.rtc"
+        if not (rti.is_file() and rtc.is_file()):
+            return None
+        interfaces[crate_name] = rti
+        codegen_interfaces[crate_name] = rtc
 
-    with _exclusive_lock(lock_path):
-        cache_root.mkdir(parents=True, exist_ok=True)
         if need_native:
-            (cache_root / opt_dir).mkdir(parents=True, exist_ok=True)
+            rtb = cache_root / f"{crate_name}.rtb"
+            rtg = cache_root / f"{crate_name}.rtg"
+            obj = cache_root / opt_dir / f"{crate_name}.o"
+            if not (rtb.is_file() and rtg.is_file() and obj.is_file()):
+                return None
+            exports[crate_name] = rtg
+            objects[crate_name] = obj
 
-        for crate_name, deps in STDLIB_DAG:
-            src_root = env.rattle_home / "library" / crate_name / "src" / "lib.rt"
-            rti = cache_root / f"{crate_name}.rti"
-            rtc = cache_root / f"{crate_name}.rtc"
-            dep_ifaces: list[str] = []
-            for dep in deps:
-                dep_ifaces.extend(
-                    [
-                        "--interface",
-                        str(interfaces[dep]),
-                        "--codegen-interface",
-                        str(codegen_interfaces[dep]),
-                    ]
-                )
+        if need_mir:
+            mir = cache_root / f"{crate_name}.mir"
+            if not mir.is_file():
+                return None
+            mirs[crate_name] = mir
 
-            if not (rti.is_file() and rtc.is_file()):
-                tmp_rti = _tmp_sibling(rti)
-                tmp_rtc = _tmp_sibling(rtc)
-                try:
-                    _run_rattle_step(
-                        env.rattle_bin,
-                        [
-                            "interface",
-                            "--crate-name",
-                            crate_name,
-                            "--output",
-                            str(tmp_rti),
-                            "--codegen-output",
-                            str(tmp_rtc),
-                            "--library-crates",
-                            ALL_LIBRARY_CRATES,
-                            *dep_ifaces,
-                            str(src_root),
-                        ],
-                        label=f"stdlib interface ({crate_name})",
-                    )
-                    os.replace(tmp_rti, rti)
-                    os.replace(tmp_rtc, rtc)
-                except BaseException:
-                    tmp_rti.unlink(missing_ok=True)
-                    tmp_rtc.unlink(missing_ok=True)
-                    raise
-            interfaces[crate_name] = rti
-            codegen_interfaces[crate_name] = rtc
-
-            if need_native:
-                rtb = cache_root / f"{crate_name}.rtb"
-                rtg = cache_root / f"{crate_name}.rtg"
-                if not (rtb.is_file() and rtg.is_file()):
-                    tmp_rtb = _tmp_sibling(rtb)
-                    tmp_rtg = _tmp_sibling(rtg)
-                    try:
-                        _run_rattle_step(
-                            env.rattle_bin,
-                            [
-                                "bodies",
-                                "--crate-name",
-                                crate_name,
-                                "--output",
-                                str(tmp_rtb),
-                                "--export-output",
-                                str(tmp_rtg),
-                                "--library-crates",
-                                ALL_LIBRARY_CRATES,
-                                *dep_ifaces,
-                                str(src_root),
-                            ],
-                            label=f"stdlib bodies ({crate_name})",
-                        )
-                        os.replace(tmp_rtb, rtb)
-                        os.replace(tmp_rtg, rtg)
-                    except BaseException:
-                        tmp_rtb.unlink(missing_ok=True)
-                        tmp_rtg.unlink(missing_ok=True)
-                        raise
-                exports[crate_name] = rtg
-
-                obj = cache_root / opt_dir / f"{crate_name}.o"
-                if not obj.is_file():
-                    tmp_obj = _tmp_sibling(obj)
-                    prior_exports = [
-                        str(exports[n])
-                        for n, _ in STDLIB_DAG
-                        if n in exports and n != crate_name
-                    ]
-                    obj_args = [
-                        "object",
-                        "--crate-name",
-                        crate_name,
-                        "--output",
-                        str(tmp_obj),
-                        "--library-crates",
-                        ALL_LIBRARY_CRATES,
-                    ]
-                    if tier == "native-o3":
-                        obj_args.append("-O3")
-                    obj_args.extend([str(rtb), *prior_exports])
-                    try:
-                        _run_rattle_step(
-                            env.rattle_bin,
-                            obj_args,
-                            label=f"stdlib object/{opt_dir} ({crate_name})",
-                        )
-                        os.replace(tmp_obj, obj)
-                    except BaseException:
-                        tmp_obj.unlink(missing_ok=True)
-                        raise
-                objects[crate_name] = obj
-
-            if need_mir:
-                mir = cache_root / f"{crate_name}.mir"
-                if not mir.is_file():
-                    tmp_mir = _tmp_sibling(mir)
-                    try:
-                        _run_rattle_step(
-                            env.rattle_bin,
-                            [
-                                "mir",
-                                "--crate-name",
-                                crate_name,
-                                "--output",
-                                str(tmp_mir),
-                                "--library-crates",
-                                ALL_LIBRARY_CRATES,
-                                *dep_ifaces,
-                                str(src_root),
-                            ],
-                            label=f"stdlib mir ({crate_name})",
-                        )
-                        os.replace(tmp_mir, mir)
-                    except BaseException:
-                        tmp_mir.unlink(missing_ok=True)
-                        raise
-                mirs[crate_name] = mir
-
-        if tier == "wasm":
-            if env.wasm_dir is None:
-                raise RTestError(
-                    "WebAssembly backend requires ygg-rattle-wasm directory"
-                )
-            runtime_rt = env.wasm_dir / "runtime" / "ygg_runtime.rt"
-            rt_hash = _compute_runtime_hash(key, runtime_rt)
-            rt_mir = cache_root / f"ygg_runtime-{rt_hash}.mir"
-            if not rt_mir.is_file():
-                tmp_rt = _tmp_sibling(rt_mir)
-                try:
-                    _run_rattle_step(
-                        env.rattle_bin,
-                        [
-                            "mir",
-                            "--crate-name",
-                            "ygg_runtime",
-                            "--output",
-                            str(tmp_rt),
-                            "--library-crates",
-                            ALL_LIBRARY_CRATES,
-                            "--interface",
-                            str(interfaces["core"]),
-                            "--codegen-interface",
-                            str(codegen_interfaces["core"]),
-                            str(runtime_rt),
-                        ],
-                        label="ygg_runtime mir",
-                    )
-                    os.replace(tmp_rt, rt_mir)
-                except BaseException:
-                    tmp_rt.unlink(missing_ok=True)
-                    raise
-            ygg_runtime_mir = rt_mir
+    if runtime_rt is not None:
+        rt_hash = _compute_runtime_hash(key, runtime_rt)
+        rt_mir = cache_root / f"ygg_runtime-{rt_hash}.mir"
+        if not rt_mir.is_file():
+            return None
+        ygg_runtime_mir = rt_mir
 
     return StdlibArtifacts(
         cache_key=key,
@@ -327,24 +245,277 @@ def ensure_stdlib_artifacts(env: ToolchainEnv, *, tier: CacheTier) -> StdlibArti
     )
 
 
+def _populate_stdlib_artifacts(
+    env: ToolchainEnv,
+    stdlib_dir: Path,
+    cache_root: Path,
+    key: str,
+    tier: CacheTier,
+    *,
+    runtime_rt: Path | None,
+) -> None:
+    need_native = tier in ("native", "native-o3")
+    need_mir = tier in ("interpret", "wasm")
+    opt_dir = "o3" if tier == "native-o3" else "dev"
+
+    interfaces: dict[str, Path] = {}
+    codegen_interfaces: dict[str, Path] = {}
+    exports: dict[str, Path] = {}
+
+    stdlib_dir.mkdir(parents=True, exist_ok=True)
+    cache_root.mkdir(exist_ok=True)
+    marker = cache_root / _CACHE_ENTRY_MARKER
+    if marker.is_symlink() or (marker.exists() and not marker.is_file()):
+        raise RTestError(f"Refusing to use invalid cache marker: {marker}")
+    if not _has_valid_marker(cache_root):
+        tmp_marker = _tmp_sibling(marker)
+        try:
+            tmp_marker.write_text(_CACHE_ENTRY_MARKER_CONTENT, encoding="utf-8")
+            os.replace(tmp_marker, marker)
+        except BaseException:
+            tmp_marker.unlink(missing_ok=True)
+            raise
+
+    if need_native:
+        (cache_root / opt_dir).mkdir(parents=True, exist_ok=True)
+
+    for crate_name, deps in STDLIB_DAG:
+        src_root = env.rattle_home / "library" / crate_name / "src" / "lib.rt"
+        rti = cache_root / f"{crate_name}.rti"
+        rtc = cache_root / f"{crate_name}.rtc"
+        dep_ifaces: list[str] = []
+        for dep in deps:
+            dep_ifaces.extend(
+                [
+                    "--interface",
+                    str(interfaces[dep]),
+                    "--codegen-interface",
+                    str(codegen_interfaces[dep]),
+                ]
+            )
+
+        if not (rti.is_file() and rtc.is_file()):
+            tmp_rti = _tmp_sibling(rti)
+            tmp_rtc = _tmp_sibling(rtc)
+            try:
+                _run_rattle_step(
+                    env.rattle_bin,
+                    [
+                        "interface",
+                        "--crate-name",
+                        crate_name,
+                        "--output",
+                        str(tmp_rti),
+                        "--codegen-output",
+                        str(tmp_rtc),
+                        "--library-crates",
+                        ALL_LIBRARY_CRATES,
+                        *dep_ifaces,
+                        str(src_root),
+                    ],
+                    label=f"stdlib interface ({crate_name})",
+                )
+                os.replace(tmp_rti, rti)
+                os.replace(tmp_rtc, rtc)
+            except BaseException:
+                tmp_rti.unlink(missing_ok=True)
+                tmp_rtc.unlink(missing_ok=True)
+                raise
+        interfaces[crate_name] = rti
+        codegen_interfaces[crate_name] = rtc
+
+        if need_native:
+            rtb = cache_root / f"{crate_name}.rtb"
+            rtg = cache_root / f"{crate_name}.rtg"
+            if not (rtb.is_file() and rtg.is_file()):
+                tmp_rtb = _tmp_sibling(rtb)
+                tmp_rtg = _tmp_sibling(rtg)
+                try:
+                    _run_rattle_step(
+                        env.rattle_bin,
+                        [
+                            "bodies",
+                            "--crate-name",
+                            crate_name,
+                            "--output",
+                            str(tmp_rtb),
+                            "--export-output",
+                            str(tmp_rtg),
+                            "--library-crates",
+                            ALL_LIBRARY_CRATES,
+                            *dep_ifaces,
+                            str(src_root),
+                        ],
+                        label=f"stdlib bodies ({crate_name})",
+                    )
+                    os.replace(tmp_rtb, rtb)
+                    os.replace(tmp_rtg, rtg)
+                except BaseException:
+                    tmp_rtb.unlink(missing_ok=True)
+                    tmp_rtg.unlink(missing_ok=True)
+                    raise
+            exports[crate_name] = rtg
+
+            obj = cache_root / opt_dir / f"{crate_name}.o"
+            if not obj.is_file():
+                tmp_obj = _tmp_sibling(obj)
+                prior_exports = [
+                    str(exports[n])
+                    for n, _ in STDLIB_DAG
+                    if n in exports and n != crate_name
+                ]
+                obj_args = [
+                    "object",
+                    "--crate-name",
+                    crate_name,
+                    "--output",
+                    str(tmp_obj),
+                    "--library-crates",
+                    ALL_LIBRARY_CRATES,
+                ]
+                if tier == "native-o3":
+                    obj_args.append("-O3")
+                obj_args.extend([str(rtb), *prior_exports])
+                try:
+                    _run_rattle_step(
+                        env.rattle_bin,
+                        obj_args,
+                        label=f"stdlib object/{opt_dir} ({crate_name})",
+                    )
+                    os.replace(tmp_obj, obj)
+                except BaseException:
+                    tmp_obj.unlink(missing_ok=True)
+                    raise
+
+        if need_mir:
+            mir = cache_root / f"{crate_name}.mir"
+            if not mir.is_file():
+                tmp_mir = _tmp_sibling(mir)
+                try:
+                    _run_rattle_step(
+                        env.rattle_bin,
+                        [
+                            "mir",
+                            "--crate-name",
+                            crate_name,
+                            "--output",
+                            str(tmp_mir),
+                            "--library-crates",
+                            ALL_LIBRARY_CRATES,
+                            *dep_ifaces,
+                            str(src_root),
+                        ],
+                        label=f"stdlib mir ({crate_name})",
+                    )
+                    os.replace(tmp_mir, mir)
+                except BaseException:
+                    tmp_mir.unlink(missing_ok=True)
+                    raise
+
+    if runtime_rt is not None:
+        rt_hash = _compute_runtime_hash(key, runtime_rt)
+        rt_mir = cache_root / f"ygg_runtime-{rt_hash}.mir"
+        if not rt_mir.is_file():
+            tmp_rt = _tmp_sibling(rt_mir)
+            try:
+                _run_rattle_step(
+                    env.rattle_bin,
+                    [
+                        "mir",
+                        "--crate-name",
+                        "ygg_runtime",
+                        "--output",
+                        str(tmp_rt),
+                        "--library-crates",
+                        ALL_LIBRARY_CRATES,
+                        "--interface",
+                        str(interfaces["core"]),
+                        "--codegen-interface",
+                        str(codegen_interfaces["core"]),
+                        str(runtime_rt),
+                    ],
+                    label="ygg_runtime mir",
+                )
+                os.replace(tmp_rt, rt_mir)
+            except BaseException:
+                tmp_rt.unlink(missing_ok=True)
+                raise
+
+
+@contextmanager
+def ensure_stdlib_artifacts(
+    env: ToolchainEnv, *, tier: CacheTier
+) -> Generator[StdlibArtifacts, None, None]:
+    """Build, cache, and shared-lock standard library artifacts for the caller's scope."""
+    runtime_rt: Path | None = None
+    if tier == "wasm":
+        if env.wasm_dir is None:
+            raise RTestError("WebAssembly backend requires ygg-rattle-wasm directory")
+        runtime_rt = env.wasm_dir / "runtime" / "ygg_runtime.rt"
+
+    key = compute_stdlib_cache_key(env.rattle_home, env.rattle_bin)
+    stdlib_dir = env.build_cache_dir / "stdlib"
+    cache_root = stdlib_dir / key
+    cache_lock = env.build_cache_dir / "locks" / "stdlib.lock"
+
+    while True:
+        with _file_lock(cache_lock, shared=True):
+            _ensure_not_symlink_dir(stdlib_dir, verb="use", label="cache directory")
+            _ensure_not_symlink_dir(cache_root, verb="use", label="cache entry")
+            artifacts = _try_load_cached_artifacts(
+                cache_root, key, tier, runtime_rt=runtime_rt
+            )
+            if artifacts is not None:
+                yield artifacts
+                return
+
+        with _file_lock(cache_lock, shared=False):
+            _ensure_not_symlink_dir(stdlib_dir, verb="use", label="cache directory")
+            _ensure_not_symlink_dir(cache_root, verb="use", label="cache entry")
+            if (
+                _try_load_cached_artifacts(cache_root, key, tier, runtime_rt=runtime_rt)
+                is None
+            ):
+                _populate_stdlib_artifacts(
+                    env,
+                    stdlib_dir,
+                    cache_root,
+                    key,
+                    tier,
+                    runtime_rt=runtime_rt,
+                )
+
+
 def clean_build_cache(cache_dir: Path) -> bool:
-    """Remove cached standard library artifact entries under `stdlib/`, preserving locks and unrelated files."""
+    """Remove verified cached standard library entries under `stdlib/`, preserving locks and unrelated files."""
     stdlib_dir = cache_dir / "stdlib"
-    if not stdlib_dir.is_dir():
+    _ensure_not_symlink_dir(stdlib_dir, verb="clean", label="cache directory")
+    if not stdlib_dir.exists():
         return False
-    removed = False
-    for entry in sorted(stdlib_dir.iterdir(), key=lambda p: p.name):
-        lock_path = cache_dir / "locks" / f"stdlib-{entry.name}.lock"
-        with _exclusive_lock(lock_path):
-            if entry.is_dir() and not entry.is_symlink():
+
+    cache_lock = cache_dir / "locks" / "stdlib.lock"
+    if not cache_lock.exists():
+        try:
+            has_cache_entry = any(
+                _is_cache_entry(entry) for entry in stdlib_dir.iterdir()
+            )
+        except FileNotFoundError:
+            return False
+        if not has_cache_entry:
+            return False
+
+    with _file_lock(cache_lock, shared=False):
+        _ensure_not_symlink_dir(stdlib_dir, verb="clean", label="cache directory")
+        if not stdlib_dir.exists():
+            return False
+        removed = False
+        for entry in sorted(stdlib_dir.iterdir(), key=lambda p: p.name):
+            if _is_cache_entry(entry):
                 shutil.rmtree(entry)
                 removed = True
-            elif entry.exists() or entry.is_symlink():
-                entry.unlink()
-                removed = True
-    try:
-        stdlib_dir.rmdir()
-        removed = True
-    except OSError:
-        pass
-    return removed
+        if removed:
+            try:
+                stdlib_dir.rmdir()
+            except OSError:
+                pass
+        return removed
