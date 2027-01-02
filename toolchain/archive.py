@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import os
 import re
@@ -9,6 +10,7 @@ import shutil
 import stat
 import subprocess
 import tarfile
+import zlib
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -142,9 +144,13 @@ def _validate_member_safety(member: tarfile.TarInfo) -> str:
     if raw.startswith("/") or "\\" in raw:
         raise ArchiveError(f"Archive contains unsafe path: {raw!r}")
     normalized = _normalize_member_name(raw).rstrip("/")
-    parts = [part for part in normalized.split("/") if part]
-    if any(part in (".", "..") for part in parts):
+    if not normalized:
+        return ""
+    raw_parts = normalized.split("/")
+    if any(part == ".." for part in raw_parts):
         raise ArchiveError(f"Archive contains path traversal: {raw!r}")
+    if any(part in ("", ".") for part in raw_parts):
+        raise ArchiveError(f"Archive contains non-canonical path: {raw!r}")
     return normalized
 
 
@@ -215,6 +221,10 @@ def _validate_component_files(
         raise ArchiveError(f"Unknown component {component!r}")
 
 
+def _is_ustar_header(header: bytes) -> bool:
+    return len(header) >= 262 and header[257:262] == b"ustar"
+
+
 def _scan_or_extract(
     path: Path,
     component: str,
@@ -242,57 +252,86 @@ def _scan_or_extract(
     seen_all: set[str] = set()
     duplicates: list[str] = []
 
-    with open_archive_stream(path) as tf:
-        for member in tf:
-            member_count += 1
-            norm = _validate_member_safety(member)
-            if not norm:
-                continue
+    try:
+        with open_archive_stream(path) as tf:
+            for member in tf:
+                member_count += 1
+                norm = _validate_member_safety(member)
+                if not norm:
+                    continue
 
-            if member.uid != 0 or member.gid != 0:
-                non_zero_owner = True
-            if member.mtime != 0:
-                non_zero_mtime = True
-            if norm in seen_all:
-                duplicates.append(norm)
-            else:
-                seen_all.add(norm)
-
-            _validate_member_root(path.name, member.name, norm, extract_root)
-
-            if member.isfile():
-                file_count += 1
-                total_bytes += member.size
-                seen_files.add(norm)
-                file_modes[norm] = member.mode
-                if component == "checked" and norm.startswith("build/checked/"):
-                    if not _CHECKED_TAR_RE.match(norm):
-                        raise ArchiveError(
-                            f"{path.name}: unexpected checked proof entry {norm!r}"
-                        )
-                    if member.size == 0:
-                        raise ArchiveError(
-                            f"{path.name}: empty checked proof archive {norm!r}"
-                        )
-                    checked_tar_count += 1
-
-            if dest_resolved is not None:
-                target = (dest_resolved / norm).resolve()
-                if target != dest_resolved and dest_resolved not in target.parents:
-                    raise ArchiveError(
-                        f"{path.name}: resolved path escapes target: {norm!r}"
-                    )
-                if member.isdir():
-                    target.mkdir(parents=True, exist_ok=True)
+                if member.uid != 0 or member.gid != 0:
+                    non_zero_owner = True
+                if member.mtime != 0:
+                    non_zero_mtime = True
+                if norm in seen_all:
+                    duplicates.append(norm)
                 else:
-                    target.parent.mkdir(parents=True, exist_ok=True)
+                    seen_all.add(norm)
+
+                _validate_member_root(path.name, member.name, norm, extract_root)
+
+                is_checked_tar = (
+                    member.isfile()
+                    and component == "checked"
+                    and norm.startswith("build/checked/")
+                )
+                if member.isfile():
+                    file_count += 1
+                    total_bytes += member.size
+                    seen_files.add(norm)
+                    file_modes[norm] = member.mode
+                    if is_checked_tar:
+                        if not _CHECKED_TAR_RE.match(norm):
+                            raise ArchiveError(
+                                f"{path.name}: unexpected checked proof entry {norm!r}"
+                            )
+                        if member.size < 512:
+                            raise ArchiveError(
+                                f"{path.name}: invalid checked proof tar {norm!r}"
+                            )
+                        checked_tar_count += 1
+
+                if dest_resolved is not None:
+                    target = (dest_resolved / norm).resolve()
+                    if target != dest_resolved and dest_resolved not in target.parents:
+                        raise ArchiveError(
+                            f"{path.name}: resolved path escapes target: {norm!r}"
+                        )
+                    if member.isdir():
+                        target.mkdir(parents=True, exist_ok=True)
+                    else:
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        extracted = tf.extractfile(member)
+                        if extracted is None:
+                            raise ArchiveError(
+                                f"{path.name}: unreadable file {norm!r}"
+                            )
+                        with extracted, target.open("wb") as out:
+                            if is_checked_tar:
+                                head = extracted.read(512)
+                                if not _is_ustar_header(head):
+                                    raise ArchiveError(
+                                        f"{path.name}: invalid tar header in {norm!r}"
+                                    )
+                                out.write(head)
+                            shutil.copyfileobj(
+                                extracted, out, length=_HASH_CHUNK_BYTES
+                            )
+                        mode = stat.S_IMODE(member.mode) & 0o777
+                        os.chmod(target, mode or 0o644)
+                elif is_checked_tar:
                     extracted = tf.extractfile(member)
                     if extracted is None:
                         raise ArchiveError(f"{path.name}: unreadable file {norm!r}")
-                    with extracted, target.open("wb") as out:
-                        shutil.copyfileobj(extracted, out, length=_HASH_CHUNK_BYTES)
-                    mode = stat.S_IMODE(member.mode) & 0o777
-                    os.chmod(target, mode or 0o644)
+                    with extracted:
+                        head = extracted.read(512)
+                        if not _is_ustar_header(head):
+                            raise ArchiveError(
+                                f"{path.name}: invalid tar header in {norm!r}"
+                            )
+    except (tarfile.TarError, gzip.BadGzipFile, zlib.error, EOFError) as exc:
+        raise ArchiveError(f"{path.name}: corrupt or truncated archive: {exc}") from exc
 
     warnings: list[str] = []
     if non_zero_owner:

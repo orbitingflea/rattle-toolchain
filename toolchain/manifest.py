@@ -21,6 +21,7 @@ STDLIB_CRATES: tuple[str, ...] = (
 
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_SAFE_TAG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _NOTICE_PATH_RE = re.compile(r"LICENSES/[A-Za-z0-9._-]+")
 
 
@@ -172,11 +173,23 @@ def _parse_upstream(raw: Any, context: str) -> UpstreamSpec:
     return UpstreamSpec(repo=repo, commit=commit, license=license_name)
 
 
+def _validate_plain_filename(value: str, context: str) -> str:
+    if "/" in value or "\\" in value or value in (".", ".."):
+        raise ManifestError(f"{context} must be a plain filename: {value!r}")
+    return value
+
+
+def _validate_release_tag(tag: str) -> str:
+    if not _SAFE_TAG_RE.match(tag) or tag in (".", ".."):
+        raise ManifestError(f"Unsafe release tag: {tag!r}")
+    return tag
+
+
 def _parse_asset(component: str, raw: Any, context: str) -> AssetSpec:
     obj = _require_mapping(raw, context)
-    filename = _require_nonempty_str(obj, "filename", context)
-    if "/" in filename or "\\" in filename or filename in (".", ".."):
-        raise ManifestError(f"{context}.filename must be a plain filename: {filename!r}")
+    filename = _validate_plain_filename(
+        _require_nonempty_str(obj, "filename", context), f"{context}.filename"
+    )
     sha256 = _require_nonempty_str(obj, "sha256", context)
     if not _HEX64_RE.match(sha256):
         raise ManifestError(f"{context}.sha256 must be a 64-char lowercase hex digest")
@@ -220,10 +233,14 @@ def load_manifest(path: Path | None = None) -> Manifest:
 
     releases: dict[str, ReleaseSpec] = {}
     for tag, raw_rel in raw_releases.items():
+        _validate_release_tag(tag)
         ctx = f"releases.{tag}"
         rel_obj = _require_mapping(raw_rel, ctx)
         platform = _require_nonempty_str(rel_obj, "platform", ctx)
-        checksums_file = _require_nonempty_str(rel_obj, "checksums_file", ctx)
+        checksums_file = _validate_plain_filename(
+            _require_nonempty_str(rel_obj, "checksums_file", ctx),
+            f"{ctx}.checksums_file",
+        )
         upstream_obj = _require_mapping(rel_obj.get("upstream"), f"{ctx}.upstream")
         rattle = _parse_upstream(upstream_obj.get("rattle"), f"{ctx}.upstream.rattle")
         wasm = _parse_upstream(

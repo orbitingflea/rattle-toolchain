@@ -76,6 +76,21 @@ def _write_manifest(tmp_path: Path, data: dict) -> Path:
             lambda d: d["releases"]["rattle-3237c1496-wasm-4e50ba7"]["assets"].pop("wasm"),
             "missing required components",
         ),
+        (
+            lambda d: d["releases"]["rattle-3237c1496-wasm-4e50ba7"].__setitem__(
+                "checksums_file", "../escape.txt"
+            ),
+            "plain filename",
+        ),
+        (
+            lambda d: (
+                d["releases"].__setitem__(
+                    "../evil", d["releases"].pop("rattle-3237c1496-wasm-4e50ba7")
+                ),
+                d.__setitem__("default_release", "../evil"),
+            ),
+            "Unsafe release tag",
+        ),
     ],
 )
 def test_manifest_rejects_invalid_schema(tmp_path: Path, mutator, pattern: str) -> None:

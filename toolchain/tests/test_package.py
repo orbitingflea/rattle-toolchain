@@ -83,3 +83,47 @@ def test_package_rejects_bad_inputs(tmp_path: Path) -> None:
             wasm_commit=WASM_COMMIT,
             out_dir=tmp_path / "out2",
         )
+
+
+def test_package_preserves_dotfiles_and_blocks_escapes_and_nested_out_dir(
+    tmp_path: Path,
+) -> None:
+    rattle_dir, wasm_dir = create_synthetic_upstreams(tmp_path)
+    (wasm_dir / ".config").write_text("dot\n", encoding="utf-8")
+    (wasm_dir / "config").write_text("plain\n", encoding="utf-8")
+
+    with pytest.raises(PackageError, match="must not be inside"):
+        package_release(
+            rattle_dir=rattle_dir,
+            wasm_dir=wasm_dir,
+            rattle_commit=RATTLE_COMMIT,
+            wasm_commit=WASM_COMMIT,
+            out_dir=wasm_dir / "dist",
+        )
+
+    out_dir = tmp_path / "dist-dot"
+    res = package_release(
+        rattle_dir=rattle_dir,
+        wasm_dir=wasm_dir,
+        rattle_commit=RATTLE_COMMIT,
+        wasm_commit=WASM_COMMIT,
+        out_dir=out_dir,
+        zstd_level=1,
+    )
+    wasm_archive = out_dir / res.release.assets["wasm"].filename
+    with open_archive_stream(wasm_archive) as tf:
+        wasm_names = {m.name for m in tf}
+    assert f"ygg-rattle-wasm-{WASM_COMMIT[:7]}/.config" in wasm_names
+    assert f"ygg-rattle-wasm-{WASM_COMMIT[:7]}/config" in wasm_names
+
+    outside = tmp_path / "secret.txt"
+    outside.write_text("outside\n", encoding="utf-8")
+    os.symlink(outside, wasm_dir / "src" / "escape.ts")
+    with pytest.raises(PackageError, match="escapes source tree"):
+        package_release(
+            rattle_dir=rattle_dir,
+            wasm_dir=wasm_dir,
+            rattle_commit=RATTLE_COMMIT,
+            wasm_commit=WASM_COMMIT,
+            out_dir=tmp_path / "dist-escape",
+        )

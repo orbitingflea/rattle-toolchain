@@ -94,6 +94,31 @@ def test_rejects_path_traversal_and_absolute_paths(tmp_path: Path) -> None:
     with pytest.raises(ArchiveError, match="unsafe path"):
         inspect_archive(absolute, "wasm", "ygg-rattle-wasm-1234567")
 
+    double_slash = _write_tar_gz(
+        tmp_path / "dbl.tar.gz",
+        [(_file_info("ygg-rattle-wasm-1234567//src/cli.ts"), b"x")],
+    )
+    with pytest.raises(ArchiveError, match="non-canonical path"):
+        inspect_archive(double_slash, "wasm", "ygg-rattle-wasm-1234567")
+
+
+def test_rejects_corrupt_archive_and_non_tar_checked_proof(tmp_path: Path) -> None:
+    corrupt = tmp_path / "corrupt.tar.gz"
+    corrupt.write_bytes(b"not-a-gzip-file")
+    with pytest.raises(ArchiveError, match="corrupt or truncated"):
+        inspect_archive(corrupt, "wasm", "ygg-rattle-wasm-1234567")
+
+    bad_checked = _write_tar_gz(
+        tmp_path / "bad-checked.tar.gz",
+        [
+            (_file_info("LICENSE"), b"Apache"),
+            (_file_info("NOTICE"), b"Notice"),
+            (_file_info(f"build/checked/{'b' * 64}.tar"), b"not-a-tar" * 100),
+        ],
+    )
+    with pytest.raises(ArchiveError, match="invalid tar header"):
+        inspect_archive(bad_checked, "checked", "")
+
 
 def test_rejects_root_escape_and_duplicates(tmp_path: Path) -> None:
     escaped = _write_tar_gz(

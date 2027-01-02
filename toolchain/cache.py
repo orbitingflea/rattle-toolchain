@@ -38,14 +38,20 @@ class CachedComponent:
 
 
 def default_cache_dir() -> Path:
-    """Return the default persistent cache directory."""
+    """Return the default persistent cache directory as an absolute path."""
     explicit = os.environ.get("RATTLE_TOOLCHAIN_CACHE")
     if explicit:
-        return Path(explicit).expanduser()
+        return Path(explicit).expanduser().resolve()
     xdg = os.environ.get("XDG_CACHE_HOME")
     if xdg:
-        return Path(xdg).expanduser() / "rattle-toolchain"
-    return Path.home() / ".cache" / "rattle-toolchain"
+        return (Path(xdg).expanduser() / "rattle-toolchain").resolve()
+    return (Path.home() / ".cache" / "rattle-toolchain").resolve()
+
+
+def _resolve_cache_root(cache_dir: Path | None) -> Path:
+    if cache_dir is None:
+        return default_cache_dir()
+    return cache_dir.expanduser().resolve()
 
 
 def parse_components(raw: str | Sequence[str]) -> tuple[str, ...]:
@@ -134,9 +140,13 @@ def download_verified_file(
                 "wb"
             ) as out:
                 while chunk := resp.read(_DOWNLOAD_CHUNK_BYTES):
+                    written += len(chunk)
+                    if expected_size is not None and written > expected_size:
+                        raise CacheError(
+                            f"Download for {dest_path.name} exceeded expected {expected_size} bytes"
+                        )
                     out.write(chunk)
                     digest.update(chunk)
-                    written += len(chunk)
 
             if expected_size is not None and written != expected_size:
                 raise CacheError(
@@ -185,7 +195,7 @@ def ensure_archive(
     """Return a SHA-256-verified archive path for a component, fetching if absent."""
     asset = release.assets[component]
     if source_dir is not None:
-        local = source_dir / asset.filename
+        local = (source_dir.expanduser().resolve()) / asset.filename
         if not local.is_file():
             raise CacheError(f"Missing local archive: {local}")
         if local.stat().st_size != asset.size:
@@ -199,7 +209,7 @@ def ensure_archive(
             )
         return local
 
-    root = cache_dir or default_cache_dir()
+    root = _resolve_cache_root(cache_dir)
     lock_path = root / "locks" / f"archive-{asset.sha256[:16]}.lock"
     archive_dir = root / "archives" / asset.sha256
     archive_path = archive_dir / asset.filename
@@ -220,6 +230,16 @@ def ensure_archive(
         return archive_path
 
 
+def _unpacked_entrypoint_exists(comp_root: Path, component: str) -> bool:
+    if component == "compiler":
+        return (comp_root / "build" / "rattle").is_file()
+    if component == "checked":
+        return (comp_root / "build" / "checked").is_dir()
+    if component == "wasm":
+        return (comp_root / "src" / "cli.ts").is_file()
+    return False
+
+
 def ensure_component(
     manifest: Manifest,
     release: ReleaseSpec,
@@ -231,19 +251,11 @@ def ensure_component(
 ) -> CachedComponent:
     """Ensure a component is downloaded, verified, and unpacked in the persistent cache."""
     asset = release.assets[component]
-    root = cache_dir or default_cache_dir()
-    archive_path = ensure_archive(
-        manifest,
-        release,
-        component,
-        cache_dir=root,
-        source_dir=source_dir,
-        base_url=base_url,
-    )
-
+    root = _resolve_cache_root(cache_dir)
     unpacked_parent = root / "unpacked" / release.tag
     target_dir = unpacked_parent / f"{component}-{asset.sha256[:16]}"
     lock_path = root / "locks" / f"unpack-{release.tag}-{component}-{asset.sha256[:16]}.lock"
+    comp_root = target_dir / asset.extract_root if asset.extract_root else target_dir
 
     with _exclusive_lock(lock_path):
         marker = target_dir / _VERIFIED_MARKER
@@ -251,9 +263,12 @@ def ensure_component(
             target_dir.is_dir()
             and marker.is_file()
             and marker.read_text(encoding="utf-8").strip() == asset.sha256
+            and _unpacked_entrypoint_exists(comp_root, component)
         ):
-            comp_root = (
-                target_dir / asset.extract_root if asset.extract_root else target_dir
+            archive_path = (
+                source_dir.expanduser().resolve() / asset.filename
+                if source_dir is not None
+                else root / "archives" / asset.sha256 / asset.filename
             )
             return CachedComponent(
                 component=component,
@@ -261,6 +276,16 @@ def ensure_component(
                 root_dir=comp_root,
                 sha256=asset.sha256,
             )
+
+        archive_path = ensure_archive(
+            manifest,
+            release,
+            component,
+            cache_dir=root,
+            source_dir=source_dir,
+            base_url=base_url,
+            verify_existing=True,
+        )
 
         unpacked_parent.mkdir(parents=True, exist_ok=True)
         stage_dir = unpacked_parent / f".{target_dir.name}.tmp.{os.getpid()}"
@@ -277,7 +302,6 @@ def ensure_component(
             shutil.rmtree(stage_dir, ignore_errors=True)
             raise
 
-    comp_root = target_dir / asset.extract_root if asset.extract_root else target_dir
     return CachedComponent(
         component=component,
         archive_path=archive_path,

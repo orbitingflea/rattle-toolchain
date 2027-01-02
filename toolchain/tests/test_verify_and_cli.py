@@ -65,6 +65,36 @@ def test_verify_local_release_and_detect_tampering(
     assert not bad_report.ok
     assert any(c.name == "checksums:file" and c.status == "failed" for c in bad_report.checks)
 
+    missing_wasm_smoke = verify_release(
+        manifest,
+        release,
+        components=("wasm",),
+        local_dir=dist_dir,
+        check_notices=False,
+        run_smoke=True,
+        require_wasm_smoke=True,
+    )
+    assert not missing_wasm_smoke.ok
+    assert any(
+        c.name == "smoke:wasm" and c.status == "failed"
+        for c in missing_wasm_smoke.checks
+    )
+
+    disabled_wasm_smoke = verify_release(
+        manifest,
+        release,
+        components=("compiler", "wasm"),
+        local_dir=dist_dir,
+        check_notices=False,
+        run_smoke=False,
+        require_wasm_smoke=True,
+    )
+    assert not disabled_wasm_smoke.ok
+    assert any(
+        c.name == "smoke:wasm" and c.status == "failed"
+        for c in disabled_wasm_smoke.checks
+    )
+
 
 def test_cli_subcommands_end_to_end(
     tmp_path: Path,

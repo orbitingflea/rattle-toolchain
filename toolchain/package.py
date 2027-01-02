@@ -29,6 +29,7 @@ from .manifest import (
 )
 
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+_SAFE_TAG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _CHECKED_FILE_RE = re.compile(r"^[0-9a-f]{64}\.tar$")
 _WASM_EXCLUDE_DIRS = frozenset({".git", "node_modules", "build", "__pycache__"})
 _WASM_EXCLUDE_FILES = frozenset({".DS_Store"})
@@ -52,14 +53,16 @@ def _collect_dereferenced_entries(
     base_dir: Path,
     archive_prefix: str,
     *,
+    boundary_dir: Path | None = None,
     exclude_dirs: frozenset[str] = frozenset(),
     exclude_files: frozenset[str] = frozenset(),
 ) -> list[tuple[str, Path | None]]:
-    """Collect sorted `(arcname, source_file_or_None_for_dir)` pairs, following symlinks."""
+    """Collect sorted `(arcname, source_file_or_None_for_dir)` pairs, following symlinks inside boundary_dir."""
     entries: dict[str, Path | None] = {}
     root_arc = archive_prefix.rstrip("/")
     if root_arc:
         entries[root_arc] = None
+    boundary_resolved = (boundary_dir or base_dir).resolve()
 
     for current_root, dirs, files in os.walk(base_dir, followlinks=True):
         cur_path = Path(current_root)
@@ -72,6 +75,10 @@ def _collect_dereferenced_entries(
             if not resolved_dir.is_dir():
                 raise PackageError(
                     f"Broken directory symlink in package input: {cur_path / dirname}"
+                )
+            if not resolved_dir.is_relative_to(boundary_resolved):
+                raise PackageError(
+                    f"Directory symlink escapes source tree: {cur_path / dirname} -> {resolved_dir}"
                 )
             if resolved_dir == cur_resolved or resolved_dir in cur_resolved.parents:
                 raise PackageError(
@@ -90,7 +97,13 @@ def _collect_dereferenced_entries(
                 continue
             src = (cur_path / filename).resolve()
             if not src.is_file():
-                raise PackageError(f"Expected regular file after dereferencing: {cur_path / filename}")
+                raise PackageError(
+                    f"Expected regular file after dereferencing: {cur_path / filename}"
+                )
+            if not src.is_relative_to(boundary_resolved):
+                raise PackageError(
+                    f"File symlink escapes source tree: {cur_path / filename} -> {src}"
+                )
             arc = _join_arc(root_arc, rel_dir / filename)
             entries[arc] = src
 
@@ -98,7 +111,7 @@ def _collect_dereferenced_entries(
 
 
 def _join_arc(prefix: str, rel: Path) -> str:
-    rel_posix = rel.as_posix().lstrip("./")
+    rel_posix = "" if rel == Path(".") else rel.as_posix()
     if not prefix:
         return rel_posix
     if not rel_posix:
@@ -206,7 +219,11 @@ def _resolve_rattle_subtree(rattle_dir: Path) -> tuple[Path, Path, Path]:
 
 
 def _build_compiler_entries(
-    pkg_dir: Path, license_file: Path, notice_file: Path, extract_root: str
+    rattle_dir: Path,
+    pkg_dir: Path,
+    license_file: Path,
+    notice_file: Path,
+    extract_root: str,
 ) -> list[tuple[str, Path | None]]:
     rattle_bin = (pkg_dir / "build" / "rattle").resolve()
     if not rattle_bin.is_file():
@@ -227,7 +244,9 @@ def _build_compiler_entries(
         if not (crate_dir / "src" / "lib.rt").is_file():
             raise PackageError(f"Missing standard library crate entry: {crate_dir / 'src' / 'lib.rt'}")
         for arc, src in _collect_dereferenced_entries(
-            crate_dir, f"{extract_root}/library/{crate}"
+            crate_dir,
+            f"{extract_root}/library/{crate}",
+            boundary_dir=rattle_dir,
         ):
             entries[arc] = src
 
@@ -235,11 +254,12 @@ def _build_compiler_entries(
 
 
 def _build_checked_entries(
-    pkg_dir: Path, license_file: Path, notice_file: Path
+    rattle_dir: Path, pkg_dir: Path, license_file: Path, notice_file: Path
 ) -> list[tuple[str, Path | None]]:
     checked_dir = pkg_dir / "build" / "checked"
     if not checked_dir.is_dir():
         raise PackageError(f"Missing checked proof directory: {checked_dir}")
+    rattle_root = rattle_dir.resolve()
 
     entries: dict[str, Path | None] = {
         "LICENSE": license_file,
@@ -252,8 +272,14 @@ def _build_checked_entries(
         if not _CHECKED_FILE_RE.match(child.name):
             continue
         resolved = child.resolve()
-        if not resolved.is_file() or resolved.stat().st_size == 0:
+        if not resolved.is_relative_to(rattle_root):
+            raise PackageError(f"Checked archive symlink escapes source tree: {child}")
+        if not resolved.is_file() or resolved.stat().st_size < 512:
             raise PackageError(f"Invalid or empty checked proof archive: {child}")
+        with resolved.open("rb") as handle:
+            head = handle.read(512)
+        if len(head) < 262 or head[257:262] != b"ustar":
+            raise PackageError(f"Checked proof file is not a valid tar archive: {child}")
         entries[f"build/checked/{child.name}"] = resolved
         tar_count += 1
 
@@ -296,6 +322,16 @@ def package_release(
     rattle_short = rattle_commit[:9]
     wasm_short = wasm_commit[:7]
     release_tag = tag or f"rattle-{rattle_short}-wasm-{wasm_short}"
+    if not _SAFE_TAG_RE.match(release_tag) or release_tag in (".", ".."):
+        raise PackageError(f"Unsafe release tag: {release_tag!r}")
+
+    out_resolved = out_dir.resolve()
+    if out_resolved.is_relative_to(rattle_dir.resolve()) or out_resolved.is_relative_to(
+        wasm_dir.resolve()
+    ):
+        raise PackageError(
+            "out_dir must not be inside rattle_dir or wasm_dir"
+        )
     out_dir.mkdir(parents=True, exist_ok=True)
 
     pkg_dir, license_file, notice_file = _resolve_rattle_subtree(rattle_dir)
@@ -313,12 +349,14 @@ def package_release(
 
     _write_tar_zst(
         compiler_path,
-        _build_compiler_entries(pkg_dir, license_file, notice_file, compiler_root),
+        _build_compiler_entries(
+            rattle_dir, pkg_dir, license_file, notice_file, compiler_root
+        ),
         zstd_level=zstd_level,
     )
     _write_tar_zst(
         checked_path,
-        _build_checked_entries(pkg_dir, license_file, notice_file),
+        _build_checked_entries(rattle_dir, pkg_dir, license_file, notice_file),
         zstd_level=zstd_level,
     )
     _write_tar_gz(wasm_path, _build_wasm_entries(wasm_dir, wasm_root))

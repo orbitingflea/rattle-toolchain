@@ -121,22 +121,29 @@ def _run_native_smoke(compiler_root: Path, work_dir: Path) -> CheckResult:
     rti_path = work_dir / "smoke.rti"
     src_path.write_text(_SMOKE_RATTLE_SRC, encoding="utf-8")
 
-    proc = subprocess.run(
-        [
-            str(rattle_bin),
-            "interface",
-            "--crate-name",
-            "smoke",
-            "--output",
-            str(rti_path),
-            str(src_path),
-        ],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            [
+                str(rattle_bin),
+                "interface",
+                "--crate-name",
+                "smoke",
+                "--output",
+                str(rti_path),
+                str(src_path),
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return CheckResult(
+            "smoke:compiler",
+            "failed",
+            f"build/rattle execution failed: {exc}",
+        )
     if proc.returncode != 0:
         stderr = (proc.stderr or proc.stdout).strip()
         return CheckResult(
@@ -188,26 +195,33 @@ def _run_wasm_smoke(
     env["RATTLE_HOME"] = str(compiler_root)
 
     for out_path in (out1, out2):
-        proc = subprocess.run(
-            [
-                node_bin,
-                "--experimental-strip-types",
-                "--no-warnings",
-                str(cli_ts),
-                "build",
-                "--no-threads",
-                "--no-names",
-                "--export-all",
-                str(src_path),
-                str(out_path),
-            ],
-            env=env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=120,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                [
+                    node_bin,
+                    "--experimental-strip-types",
+                    "--no-warnings",
+                    str(cli_ts),
+                    "build",
+                    "--no-threads",
+                    "--no-names",
+                    "--export-all",
+                    str(src_path),
+                    str(out_path),
+                ],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            return CheckResult(
+                "smoke:wasm",
+                "failed",
+                f"ygg-rattle-wasm execution failed: {exc}",
+            )
         if proc.returncode != 0:
             stderr = (proc.stderr or proc.stdout).strip()
             return CheckResult(
@@ -227,14 +241,21 @@ def _run_wasm_smoke(
             "ygg-rattle-wasm output is not byte-for-byte reproducible across two builds",
         )
 
-    run_proc = subprocess.run(
-        [node_bin, "-e", _NODE_WASM_CHECK_JS, str(out1)],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
+    try:
+        run_proc = subprocess.run(
+            [node_bin, "-e", _NODE_WASM_CHECK_JS, str(out1)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return CheckResult(
+            "smoke:wasm",
+            "failed",
+            f"compiled wasm execution failed: {exc}",
+        )
     if run_proc.returncode != 0 or "wasm-ok:42" not in run_proc.stdout:
         stderr = (run_proc.stderr or run_proc.stdout).strip()
         return CheckResult(
@@ -349,54 +370,61 @@ def verify_release(
             checks.append(CheckResult("checksums:file", "failed", str(exc)))
 
     resolved_archives: dict[str, Path] = {}
-    for comp in components:
-        asset = release.assets[comp]
-        try:
-            archive_path = ensure_archive(
-                manifest,
-                release,
-                comp,
-                cache_dir=cache_dir,
-                source_dir=local_dir,
-                base_url=base_url,
-                verify_existing=True,
-            )
-            resolved_archives[comp] = archive_path
-            checks.append(
-                CheckResult(
-                    f"sha256:{comp}",
-                    "ok",
-                    f"{asset.filename} ({asset.size} bytes) matches pinned SHA-256",
-                )
-            )
-        except (CacheError, ArchiveError) as exc:
-            checks.append(CheckResult(f"sha256:{comp}", "failed", str(exc)))
-            continue
+    with tempfile.TemporaryDirectory(prefix="rattle-verify-") as tmp:
+        tmp_path = Path(tmp)
+        effective_cache = (
+            tmp_path / "remote-cache"
+            if (base_url is not None and local_dir is None)
+            else cache_dir
+        )
 
-        if not (run_smoke and comp in ("compiler", "wasm")):
+        for comp in components:
+            asset = release.assets[comp]
             try:
-                report = inspect_archive(
-                    archive_path,
+                archive_path = ensure_archive(
+                    manifest,
+                    release,
                     comp,
-                    asset.extract_root,
-                    strict_determinism=strict_determinism,
+                    cache_dir=effective_cache,
+                    source_dir=local_dir,
+                    base_url=base_url,
+                    verify_existing=True,
                 )
-                archive_reports.append(report)
-                detail = (
-                    f"{report.member_count} entries, {report.file_count} files"
-                    + (
-                        f", {report.checked_tar_count} checked proof tars"
-                        if comp == "checked"
-                        else ""
+                resolved_archives[comp] = archive_path
+                checks.append(
+                    CheckResult(
+                        f"sha256:{comp}",
+                        "ok",
+                        f"{asset.filename} ({asset.size} bytes) matches pinned SHA-256",
                     )
                 )
-                checks.append(CheckResult(f"archive:{comp}", "ok", detail))
-            except ArchiveError as exc:
-                checks.append(CheckResult(f"archive:{comp}", "failed", str(exc)))
+            except (CacheError, ArchiveError) as exc:
+                checks.append(CheckResult(f"sha256:{comp}", "failed", str(exc)))
+                continue
 
-    if run_smoke and ("compiler" in resolved_archives or "wasm" in resolved_archives):
-        with tempfile.TemporaryDirectory(prefix="rattle-verify-") as tmp:
-            tmp_path = Path(tmp)
+            if not (run_smoke and comp in ("compiler", "wasm")):
+                try:
+                    report = inspect_archive(
+                        archive_path,
+                        comp,
+                        asset.extract_root,
+                        strict_determinism=strict_determinism,
+                    )
+                    archive_reports.append(report)
+                    detail = (
+                        f"{report.member_count} entries, {report.file_count} files"
+                        + (
+                            f", {report.checked_tar_count} checked proof tars"
+                            if comp == "checked"
+                            else ""
+                        )
+                    )
+                    checks.append(CheckResult(f"archive:{comp}", "ok", detail))
+                except ArchiveError as exc:
+                    checks.append(CheckResult(f"archive:{comp}", "failed", str(exc)))
+
+        wasm_smoke_ran = False
+        if run_smoke and ("compiler" in resolved_archives or "wasm" in resolved_archives):
             compiler_root: Path | None = None
             wasm_root: Path | None = None
 
@@ -451,6 +479,7 @@ def verify_release(
             if compiler_root is not None:
                 checks.append(_run_native_smoke(compiler_root, smoke_dir))
             if compiler_root is not None and wasm_root is not None:
+                wasm_smoke_ran = True
                 checks.append(
                     _run_wasm_smoke(
                         compiler_root,
@@ -465,7 +494,17 @@ def verify_release(
                     if "compiler" in components
                     else "compiler component not included in verification run"
                 )
-                checks.append(CheckResult("smoke:wasm", "skipped", reason))
+                status = "failed" if require_wasm_smoke else "skipped"
+                wasm_smoke_ran = True
+                checks.append(CheckResult("smoke:wasm", status, reason))
+
+        if require_wasm_smoke and not wasm_smoke_ran:
+            reason = (
+                "smoke tests disabled via --no-smoke"
+                if not run_smoke
+                else "required components (compiler and wasm) were not both verified"
+            )
+            checks.append(CheckResult("smoke:wasm", "failed", reason))
 
     return VerificationReport(
         release_tag=release.tag,

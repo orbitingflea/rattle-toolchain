@@ -139,3 +139,35 @@ def test_tampered_download_fails_without_leaving_temp_files(
     archive_dir = cache_dir / "archives" / release.assets["wasm"].sha256
     assert list(archive_dir.glob("*.tmp.*")) == []
     assert not (archive_dir / release.assets["wasm"].filename).exists()
+
+
+def test_relative_cache_dir_resolves_absolute_and_recovers_missing_entrypoint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    packaged_release: tuple[Path, Manifest, PackageResult],
+) -> None:
+    dist_dir, manifest, _ = packaged_release
+    release = manifest.get_release()
+    monkeypatch.chdir(tmp_path)
+
+    env, fetched = resolve_toolchain_env(
+        manifest,
+        release,
+        ("compiler",),
+        cache_dir=Path("rel-cache"),
+        source_dir=dist_dir,
+    )
+    compiler_bin = Path(env["RATTLE_COMPILER"])
+    assert compiler_bin.is_absolute()
+    assert compiler_bin.is_file()
+
+    compiler_bin.unlink()
+    repaired = ensure_component(
+        manifest,
+        release,
+        "compiler",
+        cache_dir=Path("rel-cache"),
+        source_dir=dist_dir,
+    )
+    assert (repaired.root_dir / "build" / "rattle").is_file()
+    assert repaired.root_dir == fetched["compiler"].root_dir
