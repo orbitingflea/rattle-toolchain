@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -200,3 +201,105 @@ def test_package_rejects_mutual_symlink_cycle_and_allows_diamond_dag(
             out_dir=tmp_path / "dist-up-cycle",
             zstd_level=1,
         )
+
+
+def test_package_detects_upward_cycle_through_symlinked_subdir(tmp_path: Path) -> None:
+    rattle_dir, wasm_dir = create_synthetic_upstreams(tmp_path)
+    vendor = wasm_dir / "vendor"
+    sub = vendor / "sub"
+    other = vendor / "other"
+    sub.mkdir(parents=True)
+    other.mkdir()
+    (other / "ok.ts").write_text("export const ok = true;\n", encoding="utf-8")
+    os.symlink("../vendor/sub", wasm_dir / "src" / "link")
+    os.symlink("nonexistent", vendor / "broken")
+    os.symlink("..", sub / "up")
+
+    with pytest.raises(PackageError, match=r"Symlink cycle detected.*src/link/up$"):
+        package_release(
+            rattle_dir=rattle_dir,
+            wasm_dir=wasm_dir,
+            rattle_commit=RATTLE_COMMIT,
+            wasm_commit=WASM_COMMIT,
+            out_dir=tmp_path / "dist-vendor-cycle",
+            zstd_level=1,
+        )
+
+    (sub / "up").unlink()
+    (vendor / "broken").unlink()
+    os.symlink("../other", sub / "peer")
+    os.symlink("../vendor", wasm_dir / "src" / "vendor_ref")
+
+    out_ok = tmp_path / "dist-vendor-dag"
+    res = package_release(
+        rattle_dir=rattle_dir,
+        wasm_dir=wasm_dir,
+        rattle_commit=RATTLE_COMMIT,
+        wasm_commit=WASM_COMMIT,
+        out_dir=out_ok,
+        zstd_level=1,
+    )
+    wasm_archive = out_ok / res.release.assets["wasm"].filename
+    with open_archive_stream(wasm_archive) as tf:
+        wasm_names = {m.name for m in tf}
+    assert f"ygg-rattle-wasm-{WASM_COMMIT[:7]}/src/link/peer/ok.ts" in wasm_names
+    assert f"ygg-rattle-wasm-{WASM_COMMIT[:7]}/src/vendor_ref/other/ok.ts" in wasm_names
+
+
+def test_package_skips_cyclic_excluded_file_symlink(tmp_path: Path) -> None:
+    rattle_dir, wasm_dir = create_synthetic_upstreams(tmp_path)
+    os.symlink(".DS_Store", wasm_dir / "src" / ".DS_Store")
+
+    out_dir = tmp_path / "dist-ds-store-cycle"
+    res = package_release(
+        rattle_dir=rattle_dir,
+        wasm_dir=wasm_dir,
+        rattle_commit=RATTLE_COMMIT,
+        wasm_commit=WASM_COMMIT,
+        out_dir=out_dir,
+        zstd_level=1,
+    )
+    wasm_archive = out_dir / res.release.assets["wasm"].filename
+    with open_archive_stream(wasm_archive) as tf:
+        wasm_names = {m.name for m in tf}
+    assert not any(name.endswith(".DS_Store") for name in wasm_names)
+
+    os.symlink("loop.ts", wasm_dir / "src" / "loop.ts")
+    with pytest.raises(PackageError, match=r"Symlink cycle detected.*src/loop\.ts$"):
+        package_release(
+            rattle_dir=rattle_dir,
+            wasm_dir=wasm_dir,
+            rattle_commit=RATTLE_COMMIT,
+            wasm_commit=WASM_COMMIT,
+            out_dir=tmp_path / "dist-loop-file",
+            zstd_level=1,
+        )
+
+
+def test_package_traverses_directory_deeper_than_recursion_limit(
+    tmp_path: Path,
+) -> None:
+    rattle_dir, wasm_dir = create_synthetic_upstreams(tmp_path)
+    depth = sys.getrecursionlimit() + 50
+    deep_dir = wasm_dir / "src"
+    for _ in range(depth):
+        deep_dir = deep_dir / "a"
+        deep_dir.mkdir()
+    (deep_dir / "leaf.ts").write_text("export const deep = 1;\n", encoding="utf-8")
+
+    out_dir = tmp_path / "dist-deep"
+    res = package_release(
+        rattle_dir=rattle_dir,
+        wasm_dir=wasm_dir,
+        rattle_commit=RATTLE_COMMIT,
+        wasm_commit=WASM_COMMIT,
+        out_dir=out_dir,
+        zstd_level=1,
+    )
+    wasm_archive = out_dir / res.release.assets["wasm"].filename
+    with open_archive_stream(wasm_archive) as tf:
+        wasm_names = {m.name for m in tf}
+    expected_leaf = (
+        f"ygg-rattle-wasm-{WASM_COMMIT[:7]}/src/" + "/".join(["a"] * depth) + "/leaf.ts"
+    )
+    assert expected_leaf in wasm_names
