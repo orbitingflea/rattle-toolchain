@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -21,6 +20,7 @@ from xrun.graph import (
     direct_stdlib_deps,
     user_crate_deps,
 )
+from xrun.locks import file_lock, remaining_timeout
 from xrun.models import (
     CompileFailure,
     MissingCapability,
@@ -29,7 +29,6 @@ from xrun.models import (
     decode_output_bytes,
     run_checked,
 )
-from xrun.stdlib import file_lock
 
 MISSING_WARN_RE = re.compile(
     r"^(?P<fn>\S+)\s+needs\s+(?P<needs>.+?)(?:,\s+which isn't supported yet.*)?$"
@@ -57,9 +56,12 @@ def _parse_missing_capabilities(stderr_text: str) -> tuple[MissingCapability, ..
     return tuple(found)
 
 
-def _wasm_lock_path(paths: ToolchainPaths, wasm_dir: Path) -> Path:
-    digest = hashlib.sha256(str(wasm_dir).encode()).hexdigest()[:16]
-    return paths.cache_dir / "locks" / f"wasm-{digest}.lock"
+def _wasm_lock_path(wasm_dir: Path, wasm_cli: Path | None = None) -> Path:
+    if wasm_cli is not None:
+        resolved_cli = wasm_cli.expanduser().resolve()
+        if resolved_cli.parent.name == "src":
+            return resolved_cli.parent.parent / "build" / ".rattle-xrun.lock"
+    return wasm_dir.expanduser().resolve() / "build" / ".rattle-xrun.lock"
 
 
 def _ygg_derived_crate_name(source: Path) -> str:
@@ -69,10 +71,9 @@ def _ygg_derived_crate_name(source: Path) -> str:
     return own.replace("-", "_")
 
 
-def validate_wasm_request(
+def _validate_wasm_graph_and_options(
     paths: ToolchainPaths, graph: Sequence[CrateSpec], options: CrateOptions
-) -> tuple[Path, Path, str]:
-    wasm_dir, wasm_cli, node_bin = require_wasm(paths)
+) -> None:
     expected_compiler = (paths.rattle_home / "build" / "rattle").resolve()
     if paths.rattle_bin != expected_compiler:
         raise ToolchainError(
@@ -108,13 +109,25 @@ def validate_wasm_request(
         or options.editions
         or options.envs
         or options.no_debug_assertions
+        or options.threads is not None
         or options.max_type_depth is not None
     ):
         raise ToolchainError(
             "WebAssembly backend (ygg-rattle-wasm) does not accept --feature, --edition, "
-            "--env, --no-debug-assertions, or --max-type-depth"
+            "--env, --no-debug-assertions, --threads, or --max-type-depth"
         )
-    return wasm_dir, wasm_cli, node_bin
+
+
+def validate_wasm_request(
+    paths: ToolchainPaths,
+    graph: Sequence[CrateSpec],
+    options: CrateOptions,
+    *,
+    wasm_env: tuple[Path, Path, str] | None = None,
+) -> tuple[Path, Path, str]:
+    resolved = require_wasm(paths) if wasm_env is None else wasm_env
+    _validate_wasm_graph_and_options(paths, graph, options)
+    return resolved
 
 
 def build_wasm(
@@ -127,9 +140,12 @@ def build_wasm(
     names: bool = True,
     options: CrateOptions = DEFAULT_CRATE_OPTIONS,
     timeout: float = 60.0,
+    wasm_env: tuple[Path, Path, str] | None = None,
 ) -> tuple[float, tuple[MissingCapability, ...]]:
     """Compile graph to a WebAssembly module using ygg-rattle-wasm."""
-    wasm_dir, wasm_cli, node_bin = validate_wasm_request(paths, graph, options)
+    wasm_dir, wasm_cli, node_bin = validate_wasm_request(
+        paths, graph, options, wasm_env=wasm_env
+    )
 
     output_path = output.expanduser().resolve()
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -158,8 +174,10 @@ def build_wasm(
     env["RATTLE_HOME"] = str(paths.rattle_home)
 
     t0 = time.monotonic()
-    with file_lock(_wasm_lock_path(paths, wasm_dir)):
-        proc = run_checked(cmd, timeout=timeout, env=env)
+    deadline = t0 + timeout
+    with file_lock(_wasm_lock_path(wasm_dir, wasm_cli), timeout=timeout):
+        run_budget = remaining_timeout(deadline, timeout, cmd)
+        proc = run_checked(cmd, timeout=run_budget, env=env)
     compile_ms = (time.monotonic() - t0) * 1000.0
     missing = _parse_missing_capabilities(proc.stderr)
     return compile_ms, missing
@@ -175,9 +193,11 @@ def run_wasm(
     options: CrateOptions = DEFAULT_CRATE_OPTIONS,
     compile_timeout: float = 60.0,
     run_timeout: float = 30.0,
+    wasm_env: tuple[Path, Path, str] | None = None,
 ) -> RunResult:
     """Compile graph with ygg-rattle-wasm and execute it in Node."""
-    wasm_dir, _wasm_cli, node_bin = require_wasm(paths)
+    resolved_env = require_wasm(paths) if wasm_env is None else wasm_env
+    wasm_dir, _wasm_cli, node_bin = resolved_env
     host_node = wasm_dir / "host" / "node.js"
     entry = graph[-1]
 
@@ -193,6 +213,7 @@ def run_wasm(
                 threads=threads,
                 options=options,
                 timeout=compile_timeout,
+                wasm_env=resolved_env,
             )
         except (CompileFailure, ToolchainError) as exc:
             return RunResult(
