@@ -26,6 +26,7 @@ from xrun.native import (
     list_tests,
     parse_test_list_line,
     run_interpret,
+    run_interpret_seeds,
     run_native,
 )
 from xrun.stdlib import StdlibArtifacts, StdlibProfile, ensure_stdlib, use_stdlib
@@ -61,6 +62,7 @@ __all__ = [
     "resolve_crate_graph",
     "resolve_toolchain",
     "run_interpret",
+    "run_interpret_seeds",
     "run_native",
     "run_wasm",
     "use_stdlib",
