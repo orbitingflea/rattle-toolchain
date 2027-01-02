@@ -14,7 +14,7 @@ from rattle_audit.scanners import (
     scan_verdict_axioms,
 )
 
-DEFAULT_EXCLUDES = (".git", ".hg", ".venv", "venv", "__pycache__", "node_modules", "bazel-*")
+DEFAULT_DIR_EXCLUDES = (".git", ".hg", ".venv", "venv", "__pycache__", "node_modules", "bazel-*")
 _BUILD_NAMES = frozenset({"BUILD", "BUILD.bazel"})
 
 
@@ -96,28 +96,36 @@ def _raise_walk_error(err: OSError) -> None:
 
 
 def _collect_files(paths: tuple[Path, ...], exclude: tuple[str, ...]) -> list[tuple[Path, Path]]:
-    abs_paths = tuple(Path(os.path.abspath(p)) for p in paths)
+    unique: list[tuple[Path, Path]] = []
+    seen_roots: set[Path] = set()
+    for raw in paths:
+        ap = Path(os.path.abspath(raw))
+        if ap not in seen_roots:
+            seen_roots.add(ap)
+            unique.append((raw, ap))
+
     shared_base: Path | None = None
-    if len(abs_paths) > 1:
-        dirs = [p if p.is_dir() else p.parent for p in abs_paths]
+    if len(unique) > 1:
+        dirs = [p if p.is_dir() else p.parent for _, p in unique]
         try:
             common = Path(os.path.commonpath(dirs))
             shared_base = common.parent if (common in dirs and common.parent != common) else common
         except ValueError:
             shared_base = None
 
-    files: list[tuple[Path, Path]] = []
-    seen: set[Path] = set()
-    for raw, root in zip(paths, abs_paths, strict=True):
+    dir_excludes = (*DEFAULT_DIR_EXCLUDES, *exclude)
+    candidates: list[tuple[Path, Path]] = []
+    seen_paths: set[Path] = set()
+    for raw, root in unique:
         if root.is_file():
             if not _is_scannable(root):
                 raise ValueError(
                     f"Unsupported file type `{raw}`; "
                     "expected BUILD, .rt, .antt, or .verdict.axioms."
                 )
-            if root not in seen:
-                seen.add(root)
-                files.append((root, shared_base or root.parent))
+            if root not in seen_paths:
+                seen_paths.add(root)
+                candidates.append((root, shared_base or root.parent))
         elif root.is_dir():
             base = shared_base or root
             real_root = root.resolve()
@@ -131,7 +139,8 @@ def _collect_files(paths: tuple[Path, ...], exclude: tuple[str, ...]) -> list[tu
                     for d in sorted(dirnames)
                     if not (cur / d).is_symlink()
                     and not any(
-                        fnmatchcase(d, p) or fnmatchcase((rel / d).as_posix(), p) for p in exclude
+                        fnmatchcase(d, p) or fnmatchcase((rel / d).as_posix(), p)
+                        for p in dir_excludes
                     )
                 ]
                 for fname in sorted(filenames):
@@ -143,11 +152,22 @@ def _collect_files(paths: tuple[Path, ...], exclude: tuple[str, ...]) -> list[tu
                         continue
                     if any(fnmatchcase(fname, p) or fnmatchcase(rel_p, p) for p in exclude):
                         continue
-                    if fpath not in seen:
-                        seen.add(fpath)
-                        files.append((fpath, base))
+                    if fpath not in seen_paths:
+                        seen_paths.add(fpath)
+                        candidates.append((fpath, base))
         else:
             raise FileNotFoundError(f"Path does not exist: {raw}")
+
+    files: list[tuple[Path, Path]] = []
+    seen_real: set[Path] = set()
+    for is_link in (False, True):
+        for fpath, base in candidates:
+            if fpath.is_symlink() is not is_link:
+                continue
+            real = fpath.resolve()
+            if real not in seen_real:
+                seen_real.add(real)
+                files.append((fpath, base))
     return files
 
 
@@ -155,15 +175,16 @@ def audit_paths(
     paths: tuple[Path, ...],
     *,
     allows: tuple[AllowRule, ...] = (),
-    exclude: tuple[str, ...] = DEFAULT_EXCLUDES,
+    exclude: tuple[str, ...] = (),
     verdict_files: tuple[Path, ...] = (),
 ) -> AuditReport:
     """Audit BUILD, `.rt`, `.antt`, and `.verdict.axioms` files under the given paths."""
     raw_findings: list[Finding] = []
-    scanned: set[Path] = set()
+    collected = _collect_files(paths, exclude)
+    scanned_count = len(collected)
+    scanned_verdicts: set[Path] = set()
 
-    for fpath, base in _collect_files(paths, exclude):
-        scanned.add(fpath.resolve())
+    for fpath, base in collected:
         display = fpath.relative_to(base).as_posix() if base in fpath.parents else fpath.as_posix()
         if fpath.name in _BUILD_NAMES:
             raw_findings.extend(scan_bazel(fpath, display))
@@ -172,14 +193,16 @@ def audit_paths(
         elif fpath.name.endswith(".antt"):
             raw_findings.extend(scan_antt(fpath, display))
         elif fpath.name.endswith(".verdict.axioms"):
+            scanned_verdicts.add(fpath.resolve())
             raw_findings.extend(scan_verdict_axioms(fpath, display))
 
     for vf in verdict_files:
         rvf = vf.resolve()
         if not rvf.is_file():
             raise FileNotFoundError(f"Verdict axioms file does not exist: {vf}")
-        if rvf not in scanned:
-            scanned.add(rvf)
+        if rvf not in scanned_verdicts:
+            scanned_verdicts.add(rvf)
+            scanned_count += 1
             raw_findings.extend(scan_verdict_axioms(rvf, vf.as_posix()))
 
     matched: set[int] = set()
@@ -204,4 +227,4 @@ def audit_paths(
 
     active.sort(key=lambda f: (f.path, f.line, f.rule, f.subject))
     suppressed.sort(key=lambda f: (f.path, f.line, f.rule, f.subject))
-    return AuditReport(len(scanned), tuple(active), tuple(suppressed), stale)
+    return AuditReport(scanned_count, tuple(active), tuple(suppressed), stale)

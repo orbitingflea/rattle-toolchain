@@ -109,8 +109,12 @@ h = {! todo !}
     (ws / "BUILD.bazel").symlink_to(templates / "shared.bzl.build")
     (ws / "real_dir").mkdir()
     (ws / "real_dir" / "Sub.antt").write_text("axiom sub_ax : Prop\n", encoding="utf-8")
+    (ws / "a_file_link.antt").symlink_to(ws / "real_dir" / "Sub.antt")
     (ws / "alias").symlink_to(ws / "real_dir", target_is_directory=True)
     (ws / "loop").symlink_to(ws, target_is_directory=True)
+    (ws / "bazel-helper.rt").write_text('extern "C" { fn bazel_file(); }\n', encoding="utf-8")
+    (ws / "bazel-bin").mkdir()
+    (ws / "bazel-bin" / "skip.rt").write_text('extern "C" { fn ignored(); }\n', encoding="utf-8")
 
     outside = tmp_path / "outside"
     outside.mkdir()
@@ -130,8 +134,10 @@ h = {! todo !}
         ("antt.hole", "{!...!}"),
         ("bazel.proved_false", "linked_crate"),
     }
-    sub_finding = next(f for f in report.findings if f.subject == "sub_ax")
-    assert sub_finding.path == "real_dir/Sub.antt"
+    sub_findings = [f for f in report.findings if f.subject == "sub_ax"]
+    assert [(f.path, f.subject) for f in sub_findings] == [("real_dir/Sub.antt", "sub_ax")]
+    rt_paths = [f.path for f in report.findings if f.rule == "rattle.foreign_extern"]
+    assert rt_paths == ["bazel-helper.rt", "lib.rt"]
 
     direct = audit_paths((ws / "BUILD.bazel",))
     assert {(f.rule, f.subject) for f in direct.findings} == {

@@ -6,7 +6,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from rattle_audit.audit import DEFAULT_EXCLUDES, AuditReport, audit_paths, parse_allow_spec
+from rattle_audit.audit import AuditReport, audit_paths, parse_allow_spec
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -71,7 +71,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         report = audit_paths(
             tuple(Path(p) for p in args.paths),
             allows=allows,
-            exclude=(*DEFAULT_EXCLUDES, *args.exclude),
+            exclude=tuple(args.exclude),
             verdict_files=tuple(args.verdict_axioms),
         )
     except (FileNotFoundError, OSError, ValueError) as exc:
