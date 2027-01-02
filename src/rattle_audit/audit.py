@@ -223,14 +223,11 @@ def _is_rattle_rs_file(
             res = bazel_by_pkg[cur][2]
             if fpath in res.rattle_src_files:
                 return True
-            if (
-                res.crates
-                or res.tested_crates
-                or res.rattle_src_files
-                or res.has_dynamic_rattle_srcs
-            ):
+            if res.has_rattle_targets:
                 return res.has_dynamic_rattle_srcs
-            return _has_rt_ancestor(fpath, cur, rt_dirs)
+            if res.has_unknown_bzl_load:
+                return _has_rt_ancestor(fpath, cur, rt_dirs)
+            return False
         if cur == base_root or cur.parent == cur:
             break
         cur = cur.parent
@@ -317,15 +314,37 @@ def audit_paths(
     scanned_paths: set[Path] = set()
     rt_dirs = {fpath.parent for fpath, _ in files if fpath.name.endswith(".rt")}
 
+    bzl_files = [(f, b) for f, b in files if f.name.endswith(".bzl")]
+    bzl_macros_by_path: dict[Path, frozenset[str]] = {}
+    bzl_results: dict[Path, BazelScanResult] = {}
+    changed = True
+    while changed:
+        changed = False
+        for fpath, base_root in bzl_files:
+            display = _display_path(fpath, base_root)
+            ws_root = _workspace_root_for(fpath.parent, base_root)
+            res = scan_bazel_file(
+                fpath, display, ws_root=ws_root, bzl_macros_by_path=bzl_macros_by_path
+            )
+            bzl_results[fpath] = res
+            if bzl_macros_by_path.get(fpath) != res.rattle_macros:
+                bzl_macros_by_path[fpath] = res.rattle_macros
+                changed = True
+
+    for fpath, _ in bzl_files:
+        scanned_paths.add(fpath)
+        raw_findings.extend(bzl_results[fpath].findings)
+
     for fpath, base_root in files:
-        name = fpath.name
-        if name in _BUILD_FILENAMES or name.endswith(".bzl"):
+        if fpath.name in _BUILD_FILENAMES:
             scanned_paths.add(fpath)
             display = _display_path(fpath, base_root)
-            bazel_res = scan_bazel_file(fpath, display)
+            ws_root = _workspace_root_for(fpath.parent, base_root)
+            bazel_res = scan_bazel_file(
+                fpath, display, ws_root=ws_root, bzl_macros_by_path=bzl_macros_by_path
+            )
             raw_findings.extend(bazel_res.findings)
-            if name in _BUILD_FILENAMES:
-                bazel_by_pkg[fpath.parent] = (display, base_root, bazel_res)
+            bazel_by_pkg[fpath.parent] = (display, base_root, bazel_res)
 
     for fpath, base_root in files:
         name = fpath.name

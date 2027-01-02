@@ -237,6 +237,55 @@ def test_ordinary_rust_crates_and_non_rattle_rs_files_are_not_scanned(
     assert any(f["rule"] == "rattle.foreign_extern" for f in rs_payload["findings"])
 
 
+def test_rattle_rs_membership_filegroup_macro_and_default_srcs(tmp_path: Path, capsys) -> None:
+    fg_pkg = tmp_path / "fg"
+    (fg_pkg / "src").mkdir(parents=True)
+    (fg_pkg / "BUILD.bazel").write_text(
+        'filegroup(name = "s", srcs = glob(["src/**"]))\n'
+        'rattle_library(name = "a", srcs = [":s"])\n',
+        encoding="utf-8",
+    )
+    (fg_pkg / "src" / "lib.rs").write_text(
+        'unsafe extern "C" {\n    safe fn fg_sys() -> i32;\n}\n',
+        encoding="utf-8",
+    )
+
+    macro_ws = tmp_path / "macro_ws"
+    (macro_ws / "src").mkdir(parents=True)
+    (macro_ws / "MODULE.bazel").write_text('module(name = "macro_ws")\n', encoding="utf-8")
+    (macro_ws / "d.bzl").write_text(
+        "def my_lib(name, srcs = None):\n    rattle_library(name = name, srcs = srcs)\n",
+        encoding="utf-8",
+    )
+    (macro_ws / "BUILD.bazel").write_text(
+        'load("//:d.bzl", "my_lib")\nmy_lib(name = "a", srcs = [":src/lib.rs"])\n',
+        encoding="utf-8",
+    )
+    (macro_ws / "src" / "lib.rs").write_text(
+        'unsafe extern "C" {\n    safe fn macro_sys() -> i32;\n}\n',
+        encoding="utf-8",
+    )
+
+    mixed = tmp_path / "mixed"
+    (mixed / "src").mkdir(parents=True)
+    (mixed / "bench").mkdir(parents=True)
+    (mixed / "BUILD.bazel").write_text(
+        'rattle_library(name = "a")\nrust_library(name = "r", srcs = ["bench/d.rs"])\n',
+        encoding="utf-8",
+    )
+    (mixed / "src" / "lib.rt").write_text("pub fn ok() {}\n", encoding="utf-8")
+    (mixed / "bench" / "d.rs").write_text(
+        'unsafe extern "C" {\n    fn bench_sys() -> i32;\n}\n',
+        encoding="utf-8",
+    )
+
+    exit_code = main(["--json", str(tmp_path)])
+    payload = json.loads(capsys.readouterr().out)
+    assert exit_code == 1
+    subjects = {f["subject"] for f in payload["findings"] if f["rule"] == "rattle.foreign_extern"}
+    assert subjects == {"fg_sys", "macro_sys"}
+
+
 def test_overlapping_allows_and_literal_question_mark_subject(tmp_path: Path, capsys) -> None:
     (tmp_path / "Proof.antt").write_text("h1 = ?rest\nh2 = xrest\n", encoding="utf-8")
     exit_code = main(

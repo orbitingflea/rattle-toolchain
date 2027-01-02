@@ -116,8 +116,8 @@ rl(name = "var_alias", proved = 0)
     )
     res = scan_bazel_file(build, "BUILD.bazel")
     found = {(f.rule, f.subject) for f in res.findings}
-    assert ("bazel.foreign_axiom", "app::ffi::run") in found
-    assert ("bazel.proved_false", "early_false") in found
+    assert ("bazel.dynamic_proof_arg", "mutated:axioms") in found
+    assert ("bazel.dynamic_proof_arg", "early_false:proved") in found
     assert ("bazel.proved_false", "var_alias") in found
 
     macro = tmp_path / "defs.bzl"
@@ -140,18 +140,19 @@ def test_bazel_rule_values_list_mutations_and_control_flow(tmp_path: Path) -> No
     safety.write_text(
         """
 def _with_proof(rule, name, deps = [], **kwargs):
-    rule(name = name, proved = False, deps = deps, **kwargs)
+    rule(name = name, proved = False, cc_deps = [], deps = deps, **kwargs)
 
-def crate_ternary(name, is_binary = False):
+def default_rule(name, rule = rattle_library, **kwargs):
+    rule(name = name, cc_deps = [], **kwargs)
+
+def indirect_rule(name, is_binary = False):
     rule = rattle_binary if is_binary else rattle_library
-    rule(name = name, proved = False)
+    _with_proof(rule, name)
 
-def crate_branch(name, is_binary = False):
-    if is_binary:
-        rule = rattle_binary
-    else:
-        rule = rattle_library
-    rule(name = name, proved = False)
+def loop_and_dict_rules(name, k):
+    for r in [rattle_library, rattle_binary]:
+        r(name = name, cc_deps = [])
+    {"l": rattle_library}[k](name = name, cc_deps = [])
 
 def both_branches_false(name, fast):
     proved = True
@@ -165,14 +166,17 @@ def kwonly_shadow(name, *, proved):
     rattle_library(name = name, proved = proved)
 
 proved = True
-_with_proof(rattle_library, "lib_a")
 """,
         encoding="utf-8",
     )
     safety_res = scan_bazel_file(safety, "safety.bzl")
-    proved_false_count = sum(1 for f in safety_res.findings if f.rule == "bazel.proved_false")
-    assert proved_false_count == 4
+    rules_found = [f.rule for f in safety_res.findings]
+    assert rules_found.count("bazel.foreign_deps") == 4
+    assert ("bazel.proved_false", "<dynamic>") in {(f.rule, f.subject) for f in safety_res.findings}
     assert ("bazel.dynamic_proof_arg", "<dynamic>:proved") in {
+        (f.rule, f.subject) for f in safety_res.findings
+    }
+    assert ("bazel.dynamic_proof_arg", "<dynamic>:**kwargs") in {
         (f.rule, f.subject) for f in safety_res.findings
     }
 
@@ -180,8 +184,8 @@ _with_proof(rattle_library, "lib_a")
     build.write_text(
         """
 AX = []
-AX.append("app::ffi::append_run")
-rattle_library(name = "m1", axioms = AX)
+[AX.append("app::ffi::" + n) for n in ["read", "write"]]
+rattle_binary(name = "m1", axioms = AX)
 
 U = []
 U.extend(["wire"])
@@ -206,8 +210,8 @@ rattle_binary("pos", [], [":c"], None, ["app::ffi::pos"])
     )
     res = scan_bazel_file(build, "BUILD.bazel")
     found = {(f.rule, f.subject) for f in res.findings}
-    assert ("bazel.foreign_axiom", "app::ffi::append_run") in found
-    assert ("bazel.unproved_module", "m2:wire") in found
-    assert ("bazel.foreign_axiom", "app::ffi::alias_run") in found
+    assert ("bazel.dynamic_proof_arg", "m1:axioms") in found
+    assert ("bazel.dynamic_proof_arg", "m2:unproved") in found
+    assert ("bazel.dynamic_proof_arg", "m3:axioms") in found
     assert ("bazel.dynamic_proof_arg", "<dynamic>:proved") in found
     assert ("bazel.dynamic_proof_arg", "pos:positional_args") in found
