@@ -1,12 +1,18 @@
 from __future__ import annotations
 
+import base64
 import json
 from pathlib import Path
 
 import pytest
 
 from xrun.cli import main
-from xrun.diff import compare_results, format_diff_report
+from xrun.diff import (
+    compare_results,
+    format_diff_report,
+    report_to_dict,
+    result_to_dict,
+)
 from xrun.models import RunResult
 from xrun.tests.conftest import real_toolchain_paths
 
@@ -213,6 +219,129 @@ def test_compare_results_distinguishes_signals_and_raw_bytes() -> None:
     assert [d.kind for d in rep_raw.discrepancies] == ["stdout_mismatch"]
 
 
+def test_compare_results_requires_at_least_two_comparable_results(
+    fake_toolchain, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rep_empty = compare_results("empty.rt", [])
+    assert not rep_empty.passed
+    assert [d.kind for d in rep_empty.discrepancies] == ["insufficient_results"]
+
+    ok_native = RunResult("native", "ok", 0, "ok\n", "", "exit 0", 5.0, 1.0)
+    rep_single_ok = compare_results("one.rt", [ok_native])
+    assert not rep_single_ok.passed
+    assert [d.kind for d in rep_single_ok.discrepancies] == ["insufficient_results"]
+
+    sig_native = RunResult(
+        "native", "signal", 139, "", "", "killed by signal 11 (139)", 5.0, 1.0
+    )
+    rep_single_sig = compare_results("crash.rt", [sig_native])
+    assert not rep_single_sig.passed
+    assert [d.kind for d in rep_single_sig.discrepancies] == ["insufficient_results"]
+
+    ub_interp = RunResult(
+        "interpret", "fault", None, "", "", "faulted: Overflow", 5.0, 1.0, seed=0
+    )
+    rep_with_fault = compare_results("ub.rt", [ok_native, ub_interp])
+    assert not rep_with_fault.passed
+    assert [d.kind for d in rep_with_fault.discrepancies] == ["ub_fault"]
+
+    base_flags = [
+        "--rattle-home",
+        str(fake_toolchain.rattle_home),
+        "--wasm-dir",
+        str(fake_toolchain.wasm_dir),
+        "--cache-dir",
+        str(fake_toolchain.cache_dir),
+    ]
+    prog = tmp_path / "single.rt"
+    prog.write_text("//@stdout=hi\n", encoding="utf-8")
+
+    assert main([*base_flags, "diff", "--backends", "native", str(prog)]) == 2
+    assert "at least two" in capsys.readouterr().err
+
+    assert main([*base_flags, "diff", "--backends", "interpret", str(prog)]) == 2
+    assert "at least two" in capsys.readouterr().err
+
+    assert (
+        main(
+            [
+                *base_flags,
+                "diff",
+                "--backends",
+                "interpret",
+                "--seeds",
+                "0,1",
+                str(prog),
+            ]
+        )
+        == 0
+    )
+    assert "PASS:" in capsys.readouterr().out
+
+
+def test_json_results_preserve_raw_binary_bytes(
+    fake_toolchain, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bad_a = RunResult(
+        "native",
+        "ok",
+        0,
+        "\ufffd",
+        "\ufffd",
+        "exit 0",
+        5.0,
+        1.0,
+        raw_stdout=b"\xff",
+        raw_stderr=b"\x80",
+    )
+    bad_b = RunResult(
+        "wasm",
+        "ok",
+        0,
+        "\ufffd",
+        "\ufffd",
+        "exit 0",
+        5.0,
+        1.0,
+        raw_stdout=b"\xfe",
+        raw_stderr=b"\x81",
+    )
+    dict_a = result_to_dict(bad_a)
+    dict_b = result_to_dict(bad_b)
+    assert dict_a["stdout"] == dict_b["stdout"] == "\ufffd"
+    assert dict_a["stdout_base64"] != dict_b["stdout_base64"]
+    assert base64.b64decode(str(dict_a["stdout_base64"])) == b"\xff"
+    assert base64.b64decode(str(dict_b["stdout_base64"])) == b"\xfe"
+    assert base64.b64decode(str(dict_a["stderr_base64"])) == b"\x80"
+    assert base64.b64decode(str(dict_b["stderr_base64"])) == b"\x81"
+
+    rep_dict = report_to_dict(compare_results("bin.rt", [bad_a, bad_b]))
+    results = rep_dict["results"]
+    assert isinstance(results, list)
+    assert base64.b64decode(results[0]["stdout_base64"]) == b"\xff"
+    assert base64.b64decode(results[1]["stdout_base64"]) == b"\xfe"
+
+    prog = tmp_path / "raw_json.rt"
+    prog.write_text("//@stdout-hex=fffe0d0a\n//@stderr-hex=8081\n", encoding="utf-8")
+    rc = main(
+        [
+            "--rattle-home",
+            str(fake_toolchain.rattle_home),
+            "--cache-dir",
+            str(fake_toolchain.cache_dir),
+            "run",
+            "--backend",
+            "native",
+            "--json",
+            str(prog),
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert base64.b64decode(payload["stdout_base64"]) == b"\xff\xfe\r\n"
+    assert base64.b64decode(payload["stderr_base64"]) == b"\x80\x81"
+
+
 def test_live_end_to_end_when_real_toolchain_present(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -260,3 +389,25 @@ def test_live_end_to_end_when_real_toolchain_present(
     assert len(tests) == 1
     assert tests[0]["name"] == "calc::test_add"
     assert tests[0]["should_panic"] is False
+
+    for code in (132, 133):
+        exit_rt = tmp_path / f"exit_{code}.rt"
+        exit_rt.write_text(
+            f"fn main() {{ std::process::exit({code}); }}\n", encoding="utf-8"
+        )
+        assert main([*base_flags, "diff", str(exit_rt), "--json"]) == 0
+        exit_report = json.loads(capsys.readouterr().out)
+        assert exit_report["passed"] is True
+        assert all(
+            r["kind"] == "exit" and r["exit_code"] == code
+            for r in exit_report["results"]
+        )
+
+    panic_rt = tmp_path / "panic_parity.rt"
+    panic_rt.write_text('fn main() { panic!("boom"); }\n', encoding="utf-8")
+    assert main([*base_flags, "diff", str(panic_rt), "--json"]) == 0
+    panic_report = json.loads(capsys.readouterr().out)
+    assert panic_report["passed"] is True
+    assert all(
+        r["kind"] == "abort" and r["exit_code"] == 132 for r in panic_report["results"]
+    )

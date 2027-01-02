@@ -68,14 +68,14 @@ def parse_interpreter_outcome(text: str) -> tuple[OutcomeKind, int | None, str]:
     if first_line.startswith("returned "):
         raw_code = first_line[len("returned ") :].strip()
         try:
-            code = int(raw_code)
+            code = int(raw_code) & 0xFF
         except ValueError:
             return ("error", None, cleaned)
         return ("ok" if code == 0 else "exit", code, cleaned)
     if first_line.startswith("exited with status "):
         raw_code = first_line[len("exited with status ") :].strip()
         try:
-            code = int(raw_code)
+            code = int(raw_code) & 0xFF
         except ValueError:
             return ("error", None, cleaned)
         return ("ok" if code == 0 else "exit", code, cleaned)
@@ -88,19 +88,16 @@ def parse_interpreter_outcome(text: str) -> tuple[OutcomeKind, int | None, str]:
     return ("error", None, cleaned)
 
 
-def classify_process_exit(
-    returncode: int, *, wasm_host: bool = False
-) -> tuple[OutcomeKind, int]:
-    """Normalize a native or Node/wasm process return code into an OutcomeKind."""
-    if returncode == 0:
-        return ("ok", 0)
-    if returncode == -int(signal.SIGILL) or (wasm_host and returncode == 132):
+def classify_process_exit(returncode: int) -> tuple[OutcomeKind, int]:
+    """Normalize a POSIX process return code into an OutcomeKind."""
+    if returncode == -int(signal.SIGILL):
         return ("abort", 132)
-    if returncode == -int(signal.SIGTRAP) or (wasm_host and returncode == 133):
+    if returncode == -int(signal.SIGTRAP):
         return ("trap", 133)
     if returncode < 0:
         return ("signal", 128 + abs(returncode))
-    return ("exit", returncode)
+    code = returncode & 0xFF
+    return ("ok" if code == 0 else "exit", code)
 
 
 def decode_output_bytes(data: bytes | str | None) -> tuple[str, bytes]:

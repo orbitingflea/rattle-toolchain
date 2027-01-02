@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import difflib
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -155,6 +156,23 @@ def compare_results(source: str, results: Sequence[RunResult]) -> DiffReport:
                         ),
                     )
                 )
+    elif not discrepancies:
+        detail = (
+            f"only {comparable[0].backend} produced a comparable result "
+            f"({comparable[0].kind}, code {comparable[0].exit_code})"
+            if len(comparable) == 1
+            else "no comparable backend results were produced"
+        )
+        discrepancies.append(
+            Discrepancy(
+                kind="insufficient_results",
+                summary=(
+                    "differential comparison requires at least 2 comparable results "
+                    f"(got {len(comparable)})"
+                ),
+                details=detail,
+            )
+        )
 
     return DiffReport(
         source=source,
@@ -164,12 +182,16 @@ def compare_results(source: str, results: Sequence[RunResult]) -> DiffReport:
 
 
 def result_to_dict(result: RunResult) -> dict[str, object]:
+    raw_stdout = _stream_bytes(result.stdout, result.raw_stdout)
+    raw_stderr = _stream_bytes(result.stderr, result.raw_stderr)
     return {
         "backend": result.backend,
         "kind": result.kind,
         "exit_code": result.exit_code,
         "stdout": result.stdout,
         "stderr": result.stderr,
+        "stdout_base64": base64.b64encode(raw_stdout).decode("ascii"),
+        "stderr_base64": base64.b64encode(raw_stderr).decode("ascii"),
         "detail": result.detail,
         "compile_ms": round(result.compile_ms, 2),
         "run_ms": round(result.run_ms, 2),

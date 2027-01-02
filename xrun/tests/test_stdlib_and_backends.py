@@ -24,9 +24,14 @@ from xrun.wasm import run_wasm
     [
         ("returned 0\n", "ok", 0),
         ("returned 5\n", "exit", 5),
+        ("returned 256\n", "ok", 0),
+        ("returned -1\n", "exit", 255),
         ("returned a value that isn't a scalar\n", "ok", 0),
         ("exited with status 0\n  thread 0", "ok", 0),
         ("exited with status 7\n  thread 0", "exit", 7),
+        ("exited with status 256\n  thread 0", "ok", 0),
+        ("exited with status 257\n  thread 0", "exit", 1),
+        ("exited with status -1\n  thread 0", "exit", 255),
         ("aborted: UserAbort\n  thread 0", "abort", 132),
         ("faulted: Overflow\n  thread 0", "fault", None),
         ("deadlocked\n", "deadlock", None),
@@ -187,10 +192,9 @@ def test_wasm_rejects_nested_deps_and_unsupported_options(
 
     assert classify_process_exit(132) == ("exit", 132)
     assert classify_process_exit(133) == ("exit", 133)
+    assert classify_process_exit(256) == ("ok", 0)
     assert classify_process_exit(-int(signal.SIGILL)) == ("abort", 132)
     assert classify_process_exit(-int(signal.SIGTRAP)) == ("trap", 133)
-    assert classify_process_exit(132, wasm_host=True) == ("abort", 132)
-    assert classify_process_exit(133, wasm_host=True) == ("trap", 133)
 
     simple_graph = resolve_crate_graph(app)
     res_opt = run_wasm(
@@ -237,3 +241,163 @@ def test_wasm_rejects_nested_deps_and_unsupported_options(
     )
     with pytest.raises(ToolchainError, match="not configured"):
         run_wasm(no_wasm, simple_graph)
+
+
+def test_wasm_distinguishes_exit_132_133_from_abort_and_trap(
+    fake_toolchain, tmp_path: Path
+) -> None:
+    for code in (132, 133):
+        prog = tmp_path / f"exit_{code}.rt"
+        prog.write_text(f"//@exit={code}\n", encoding="utf-8")
+        graph = resolve_crate_graph(prog)
+        nat = run_native(fake_toolchain, graph)
+        wasm = run_wasm(fake_toolchain, graph)
+        assert nat.kind == "exit"
+        assert nat.exit_code == code
+        assert wasm.kind == "exit"
+        assert wasm.exit_code == code
+
+    host_dir = fake_toolchain.wasm_dir / "host"
+    (host_dir / "host.js").write_text(
+        r"""
+export class Exit extends Error {
+  constructor(status) {
+    super(`exited ${status}`);
+    this.status = status;
+  }
+}
+export class Abort extends Error {
+  constructor(kind, text = "") {
+    super(text || `abort ${kind}`);
+    this.kind = kind;
+  }
+}
+export function notesOf(module) {
+  return module.notes;
+}
+export function giveInputs() {}
+export function createHost() {
+  return { rattle: {}, attach() {} };
+}
+""",
+        encoding="utf-8",
+    )
+    (host_dir / "kernel.js").write_text(
+        r"""
+export const WAITS = Symbol("waits");
+export function createKernel() {
+  return {
+    has: () => false,
+    call: () => 0n,
+    next: Infinity,
+    tick() {},
+    attach() {},
+    close() {},
+  };
+}
+""",
+        encoding="utf-8",
+    )
+    (host_dir / "node-network.js").write_text(
+        "export function nodeNetwork() { return { settle() {} }; }\n",
+        encoding="utf-8",
+    )
+    (host_dir / "threads.js").write_text(
+        r"""
+import { Abort, Exit } from "./host.js";
+export const endOf = (error) =>
+  error instanceof Exit ? { status: error.status }
+  : error instanceof Abort ? { kind: error.kind, text: error.message }
+  : { error: String(error) };
+export function createPool(module, { onEnd }) {
+  return {
+    async runMain() {
+      const mode = module.directives["wasm-mode"];
+      if (mode === "threaded-exit-132") onEnd({ status: 132 });
+      else if (mode === "threaded-abort") onEnd({ kind: 0, text: "thread panic" });
+      else if (mode === "threaded-trap") onEnd({ kind: 1, text: "ran out of stack" });
+      else if (mode === "threaded-runtime-trap") {
+        onEnd({ error: "RuntimeError: divide by zero\n    at wasm://wasm/0:1:1" });
+      }
+      else onEnd({ status: 0 });
+    },
+  };
+}
+""",
+        encoding="utf-8",
+    )
+    (host_dir / "node-thread.js").write_text("// stub\n", encoding="utf-8")
+    (host_dir / "node.js").write_text(
+        r"""
+import { Abort, Exit } from "./host.js";
+export function writeAll() {}
+globalThis.WebAssembly = {
+  RuntimeError: globalThis.WebAssembly.RuntimeError,
+  Module: class {
+    constructor(bytes) {
+      this.directives = JSON.parse(Buffer.from(bytes).toString("utf8"));
+      const mode = this.directives["wasm-mode"] || "";
+      this.notes = mode.startsWith("threaded-") ? { threads: {} } : {};
+    }
+  },
+  Instance: class {
+    constructor(module) {
+      const d = module.directives;
+      this.exports = {
+        memory: {},
+        main() {
+          const mode = d["wasm-mode"];
+          if (mode === "exit-132") throw new Exit(132);
+          if (mode === "exit-133") throw new Exit(133);
+          if (mode === "abort") throw new Abort(0, "panicked: boom");
+          if (mode === "trap") throw new Abort(1, "ran out of stack");
+          if (mode === "runtime-trap") {
+            throw new WebAssembly.RuntimeError("memory access out of bounds");
+          }
+          if (mode === "stack-range-error") {
+            throw new RangeError("Maximum call stack size exceeded");
+          }
+          if (mode === "host-range-error") {
+            throw new RangeError("invalid buffer length");
+          }
+          if (mode === "nan-status") return Number.NaN;
+          if (mode === "crash") throw new Error("unexpected host failure");
+          return Number(d["wasm-exit"] ?? d["exit"] ?? "0");
+        },
+      };
+    }
+  },
+};
+""",
+        encoding="utf-8",
+    )
+
+    cases = [
+        ("exit-132", "exit", 132),
+        ("exit-133", "exit", 133),
+        ("abort", "abort", 132),
+        ("trap", "trap", 133),
+        ("runtime-trap", "trap", 133),
+        ("stack-range-error", "trap", 133),
+        ("threaded-exit-132", "exit", 132),
+        ("threaded-abort", "abort", 132),
+        ("threaded-trap", "trap", 133),
+        ("threaded-runtime-trap", "trap", 133),
+    ]
+    for mode, expected_kind, expected_code in cases:
+        prog = tmp_path / f"structured_{mode.replace('-', '_')}.rt"
+        prog.write_text(f"//@wasm-mode={mode}\n", encoding="utf-8")
+        res = run_wasm(fake_toolchain, resolve_crate_graph(prog))
+        assert res.kind == expected_kind, f"{mode}: {res}"
+        assert res.exit_code == expected_code, f"{mode}: {res}"
+
+    for mode, expected_err in (
+        ("crash", "unexpected host failure"),
+        ("host-range-error", "invalid buffer length"),
+        ("nan-status", "invalid wasm exit status"),
+    ):
+        err_prog = tmp_path / f"structured_{mode.replace('-', '_')}.rt"
+        err_prog.write_text(f"//@wasm-mode={mode}\n", encoding="utf-8")
+        err_res = run_wasm(fake_toolchain, resolve_crate_graph(err_prog))
+        assert err_res.kind == "error", f"{mode}: {err_res}"
+        assert expected_err in err_res.detail
