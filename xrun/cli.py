@@ -16,7 +16,12 @@ from xrun.diff import (
     report_to_dict,
     result_to_dict,
 )
-from xrun.env import ToolchainError, ToolchainPaths, resolve_toolchain
+from xrun.env import (
+    ToolchainError,
+    ToolchainPaths,
+    default_cache_dir,
+    resolve_toolchain,
+)
 from xrun.graph import CrateOptions, parse_dep_spec, resolve_crate_graph
 from xrun.models import CompileFailure, RunResult
 from xrun.native import build_native, list_tests, run_interpret, run_native
@@ -84,6 +89,24 @@ def _add_crate_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_wasm_args(
+    parser: argparse.ArgumentParser, *, include_names: bool = False
+) -> None:
+    parser.add_argument(
+        "--no-simd", action="store_true", help="Disable wasm SIMD instructions"
+    )
+    parser.add_argument(
+        "--no-threads", action="store_true", help="Disable wasm shared-memory threads"
+    )
+    parser.add_argument(
+        "--wasm-threads", action="store_true", help="Force wasm shared-memory threads"
+    )
+    if include_names:
+        parser.add_argument(
+            "--no-names", action="store_true", help="Strip wasm function names"
+        )
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="rattle-xrun",
@@ -110,18 +133,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_build.add_argument(
         "--wasm", action="store_true", help="Compile to WebAssembly via ygg-rattle-wasm"
     )
-    p_build.add_argument(
-        "--no-simd", action="store_true", help="Disable wasm SIMD instructions"
-    )
-    p_build.add_argument(
-        "--no-threads", action="store_true", help="Disable wasm shared-memory threads"
-    )
-    p_build.add_argument(
-        "--wasm-threads", action="store_true", help="Force wasm shared-memory threads"
-    )
-    p_build.add_argument(
-        "--no-names", action="store_true", help="Strip wasm function names"
-    )
+    _add_wasm_args(p_build, include_names=True)
     p_build.add_argument(
         "--timeout", type=float, default=120.0, help="Compilation timeout in seconds"
     )
@@ -141,15 +153,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_run.add_argument(
         "--seed", type=int, default=0, help="Interpreter schedule seed (default: 0)"
     )
-    p_run.add_argument(
-        "--no-simd", action="store_true", help="Disable wasm SIMD instructions"
-    )
-    p_run.add_argument(
-        "--no-threads", action="store_true", help="Disable wasm shared-memory threads"
-    )
-    p_run.add_argument(
-        "--wasm-threads", action="store_true", help="Force wasm shared-memory threads"
-    )
+    _add_wasm_args(p_run)
     p_run.add_argument(
         "--timeout", type=float, default=30.0, help="Execution timeout in seconds"
     )
@@ -178,15 +182,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default="0",
         help="Comma-separated interpreter seeds (default: 0)",
     )
-    p_diff.add_argument(
-        "--no-simd", action="store_true", help="Disable wasm SIMD instructions"
-    )
-    p_diff.add_argument(
-        "--no-threads", action="store_true", help="Disable wasm shared-memory threads"
-    )
-    p_diff.add_argument(
-        "--wasm-threads", action="store_true", help="Force wasm shared-memory threads"
-    )
+    _add_wasm_args(p_diff)
     p_diff.add_argument(
         "--timeout", type=float, default=30.0, help="Per-backend run timeout in seconds"
     )
@@ -540,10 +536,6 @@ def _cmd_cache(paths: ToolchainPaths, args: argparse.Namespace) -> int:
         key = compute_stdlib_cache_key(paths, max_type_depth=args.max_type_depth)
         print(paths.cache_dir / "stdlib" / key)
         return 0
-    if args.action == "clean":
-        removed = clean_cache(paths)
-        print(f"Cleaned stdlib cache at {removed}")
-        return 0
 
     artifacts = ensure_stdlib(
         paths,
@@ -573,6 +565,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise ValueError(
                 f"`{args.command}` does not accept program arguments after `--`"
             )
+        if args.command == "cache" and args.action == "clean":
+            cache_dir = (
+                args.cache_dir.expanduser().resolve()
+                if args.cache_dir is not None
+                else default_cache_dir()
+            )
+            removed = clean_cache(cache_dir)
+            print(f"Cleaned stdlib cache at {removed}")
+            return 0
         paths = _resolve_paths(args)
         if args.command == "build":
             return _cmd_build(paths, args)

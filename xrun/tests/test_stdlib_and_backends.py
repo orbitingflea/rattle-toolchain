@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import signal
 from pathlib import Path
 
 import pytest
 
 from xrun.env import ToolchainError
 from xrun.graph import CrateOptions, CrateSpec, resolve_crate_graph
-from xrun.models import parse_interpreter_outcome
+from xrun.models import classify_process_exit, parse_interpreter_outcome
 from xrun.native import (
     build_native,
     list_tests,
@@ -174,6 +175,22 @@ def test_wasm_rejects_nested_deps_and_unsupported_options(
     res_nested = run_wasm(fake_toolchain, nested_graph)
     assert res_nested.kind == "compile_error"
     assert "nested user dependencies" in res_nested.detail
+
+    stdlib_dep_graph = resolve_crate_graph(
+        app,
+        None,
+        [CrateSpec(name="util", root=util, deps=("alloc",))],
+    )
+    res_stdlib_dep = run_wasm(fake_toolchain, stdlib_dep_graph)
+    assert res_stdlib_dep.kind == "compile_error"
+    assert "explicit stdlib dependencies" in res_stdlib_dep.detail
+
+    assert classify_process_exit(132) == ("exit", 132)
+    assert classify_process_exit(133) == ("exit", 133)
+    assert classify_process_exit(-int(signal.SIGILL)) == ("abort", 132)
+    assert classify_process_exit(-int(signal.SIGTRAP)) == ("trap", 133)
+    assert classify_process_exit(132, wasm_host=True) == ("abort", 132)
+    assert classify_process_exit(133, wasm_host=True) == ("trap", 133)
 
     simple_graph = resolve_crate_graph(app)
     res_opt = run_wasm(

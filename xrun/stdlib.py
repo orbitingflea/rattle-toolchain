@@ -366,9 +366,14 @@ def ensure_stdlib(
     )
 
 
-def clean_cache(paths: ToolchainPaths) -> Path:
-    """Delete cached stdlib artifacts under paths.cache_dir/stdlib."""
-    stdlib_dir = paths.cache_dir / "stdlib"
+def clean_cache(paths_or_cache_dir: ToolchainPaths | Path) -> Path:
+    """Delete cached stdlib artifacts under <cache_dir>/stdlib."""
+    cache_dir = (
+        paths_or_cache_dir.cache_dir
+        if isinstance(paths_or_cache_dir, ToolchainPaths)
+        else paths_or_cache_dir.expanduser().resolve()
+    )
+    stdlib_dir = cache_dir / "stdlib"
     if not stdlib_dir.exists():
         return stdlib_dir
     if not (stdlib_dir / CACHE_MARKER_NAME).is_file():

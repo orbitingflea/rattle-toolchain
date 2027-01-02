@@ -88,13 +88,15 @@ def parse_interpreter_outcome(text: str) -> tuple[OutcomeKind, int | None, str]:
     return ("error", None, cleaned)
 
 
-def classify_process_exit(returncode: int) -> tuple[OutcomeKind, int]:
+def classify_process_exit(
+    returncode: int, *, wasm_host: bool = False
+) -> tuple[OutcomeKind, int]:
     """Normalize a native or Node/wasm process return code into an OutcomeKind."""
     if returncode == 0:
         return ("ok", 0)
-    if returncode in (132, -int(signal.SIGILL)):
+    if returncode == -int(signal.SIGILL) or (wasm_host and returncode == 132):
         return ("abort", 132)
-    if returncode in (133, -int(signal.SIGTRAP)):
+    if returncode == -int(signal.SIGTRAP) or (wasm_host and returncode == 133):
         return ("trap", 133)
     if returncode < 0:
         return ("signal", 128 + abs(returncode))

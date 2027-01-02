@@ -52,22 +52,29 @@ def resolve_toolchain(
     """Resolve compiler, stdlib, optional ygg-rattle-wasm, and cache paths."""
     mapping = os.environ if env is None else env
 
-    compiler_raw = rattle_compiler or (
-        Path(mapping["RATTLE_COMPILER"]) if mapping.get("RATTLE_COMPILER") else None
-    )
-    home_raw = rattle_home or (
-        Path(mapping["RATTLE_HOME"]) if mapping.get("RATTLE_HOME") else None
-    )
-
-    if compiler_raw is not None:
-        rattle_bin = compiler_raw.expanduser().resolve()
+    if rattle_compiler is not None:
+        rattle_bin = rattle_compiler.expanduser().resolve()
         resolved_home = (
-            home_raw.expanduser().resolve()
-            if home_raw is not None
+            rattle_home.expanduser().resolve()
+            if rattle_home is not None
+            else (
+                Path(mapping["RATTLE_HOME"]).expanduser().resolve()
+                if mapping.get("RATTLE_HOME")
+                else rattle_bin.parent.parent.resolve()
+            )
+        )
+    elif rattle_home is not None:
+        resolved_home = rattle_home.expanduser().resolve()
+        rattle_bin = (resolved_home / "build" / "rattle").resolve()
+    elif mapping.get("RATTLE_COMPILER"):
+        rattle_bin = Path(mapping["RATTLE_COMPILER"]).expanduser().resolve()
+        resolved_home = (
+            Path(mapping["RATTLE_HOME"]).expanduser().resolve()
+            if mapping.get("RATTLE_HOME")
             else rattle_bin.parent.parent.resolve()
         )
-    elif home_raw is not None:
-        resolved_home = home_raw.expanduser().resolve()
+    elif mapping.get("RATTLE_HOME"):
+        resolved_home = Path(mapping["RATTLE_HOME"]).expanduser().resolve()
         rattle_bin = (resolved_home / "build" / "rattle").resolve()
     else:
         raise ToolchainError(
@@ -92,28 +99,31 @@ def resolve_toolchain(
             f"missing: {', '.join(missing_libs)}"
         )
 
-    wasm_cli_raw = wasm_cli or (
-        Path(mapping["YGG_RATTLE_WASM_CLI"])
-        if mapping.get("YGG_RATTLE_WASM_CLI")
-        else None
-    )
-    wasm_dir_raw = wasm_dir or (
-        Path(mapping["YGG_RATTLE_WASM_DIR"])
-        if mapping.get("YGG_RATTLE_WASM_DIR")
-        else None
-    )
-
     resolved_wasm_dir: Path | None = None
     resolved_wasm_cli: Path | None = None
-    if wasm_cli_raw is not None:
-        resolved_wasm_cli = wasm_cli_raw.expanduser().resolve()
+    if wasm_cli is not None:
+        resolved_wasm_cli = wasm_cli.expanduser().resolve()
         resolved_wasm_dir = (
-            wasm_dir_raw.expanduser().resolve()
-            if wasm_dir_raw is not None
+            wasm_dir.expanduser().resolve()
+            if wasm_dir is not None
+            else (
+                Path(mapping["YGG_RATTLE_WASM_DIR"]).expanduser().resolve()
+                if mapping.get("YGG_RATTLE_WASM_DIR")
+                else resolved_wasm_cli.parent.parent.resolve()
+            )
+        )
+    elif wasm_dir is not None:
+        resolved_wasm_dir = wasm_dir.expanduser().resolve()
+        resolved_wasm_cli = (resolved_wasm_dir / "src" / "cli.ts").resolve()
+    elif mapping.get("YGG_RATTLE_WASM_CLI"):
+        resolved_wasm_cli = Path(mapping["YGG_RATTLE_WASM_CLI"]).expanduser().resolve()
+        resolved_wasm_dir = (
+            Path(mapping["YGG_RATTLE_WASM_DIR"]).expanduser().resolve()
+            if mapping.get("YGG_RATTLE_WASM_DIR")
             else resolved_wasm_cli.parent.parent.resolve()
         )
-    elif wasm_dir_raw is not None:
-        resolved_wasm_dir = wasm_dir_raw.expanduser().resolve()
+    elif mapping.get("YGG_RATTLE_WASM_DIR"):
+        resolved_wasm_dir = Path(mapping["YGG_RATTLE_WASM_DIR"]).expanduser().resolve()
         resolved_wasm_cli = (resolved_wasm_dir / "src" / "cli.ts").resolve()
 
     resolved_cache = (

@@ -116,6 +116,10 @@ def test_cli_rejects_args_with_interpret_and_handles_run_and_cache(
     cache_path = Path(capsys.readouterr().out.strip())
     assert cache_path.is_dir()
 
+    assert main(["--cache-dir", str(fake_toolchain.cache_dir), "cache", "clean"]) == 0
+    assert "Cleaned stdlib cache" in capsys.readouterr().out
+    assert not cache_path.exists()
+
     assert main([*base_flags, "run", "--backend", "native", str(prog), "--", "x"]) == 0
     assert capsys.readouterr().out == "echo|x\n"
 

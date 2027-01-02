@@ -13,7 +13,14 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from xrun.env import ToolchainError, ToolchainPaths, require_wasm
-from xrun.graph import DEFAULT_CRATE_OPTIONS, CrateOptions, CrateSpec, user_crate_deps
+from xrun.graph import (
+    DEFAULT_CRATE_OPTIONS,
+    DEFAULT_USER_STDLIB_DEPS,
+    CrateOptions,
+    CrateSpec,
+    direct_stdlib_deps,
+    user_crate_deps,
+)
 from xrun.models import (
     CompileFailure,
     MissingCapability,
@@ -85,6 +92,16 @@ def validate_wasm_request(
             raise ToolchainError(
                 f"WebAssembly backend does not support nested user dependencies "
                 f"({spec.name} depends on {', '.join(nested)})"
+            )
+        extra_stdlib = [
+            dep
+            for dep in direct_stdlib_deps(spec)
+            if dep not in DEFAULT_USER_STDLIB_DEPS
+        ]
+        if extra_stdlib:
+            raise ToolchainError(
+                f"WebAssembly backend does not support explicit stdlib dependencies "
+                f"on {spec.name!r} ({', '.join(extra_stdlib)})"
             )
     if (
         options.features
@@ -236,7 +253,7 @@ def run_wasm(
             )
 
         run_ms = (time.monotonic() - run_t0) * 1000.0
-        kind, normalized_code = classify_process_exit(proc.returncode)
+        kind, normalized_code = classify_process_exit(proc.returncode, wasm_host=True)
         detail = f"exit {normalized_code}"
         if kind == "abort":
             detail = "aborted (132)"

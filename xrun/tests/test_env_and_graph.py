@@ -27,6 +27,19 @@ def test_resolve_toolchain_env_and_compiler_derivation(fake_toolchain) -> None:
     assert by_compiler.wasm_dir == fake_toolchain.wasm_dir
     assert by_compiler.cache_dir == fake_toolchain.cache_dir
 
+    explicit_wasm = fake_toolchain.wasm_dir
+    override = resolve_toolchain(
+        rattle_home=fake_toolchain.rattle_home,
+        wasm_dir=explicit_wasm,
+        env={
+            "RATTLE_COMPILER": "/nonexistent/rattle",
+            "YGG_RATTLE_WASM_CLI": "/nonexistent/cli.ts",
+        },
+    )
+    assert override.rattle_bin == fake_toolchain.rattle_bin
+    assert override.wasm_dir == explicit_wasm
+    assert override.wasm_cli == (explicit_wasm / "src" / "cli.ts").resolve()
+
 
 def test_resolve_toolchain_errors(tmp_path: Path, fake_toolchain) -> None:
     with pytest.raises(ToolchainError, match="not configured"):
