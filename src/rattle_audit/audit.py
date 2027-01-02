@@ -93,7 +93,7 @@ def _workspace_root_for(pkg_dir: Path, scan_root: Path) -> Path:
     while True:
         if any((cur / m).is_file() for m in ("MODULE.bazel", "WORKSPACE", "WORKSPACE.bazel")):
             return cur
-        if cur == scan_root or cur.parent == cur:
+        if cur.parent == cur:
             return scan_root
         cur = cur.parent
 

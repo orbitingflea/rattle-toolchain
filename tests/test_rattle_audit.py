@@ -11,7 +11,7 @@ def test_verdict_axioms_and_parse_error(tmp_path: Path, capsys) -> None:
         "Foreign axioms:\n"
         "axiom app::ffi::run, of the symbol `run`\n"
         "Logic axioms:\n"
-        "axiom Prim.Axiom.lem\n",
+        "axiom Prim.Axiom.lem, in antt itself\n",
         encoding="utf-8",
     )
     exit_code = main(["--json", str(verdict)])
@@ -25,6 +25,14 @@ def test_verdict_axioms_and_parse_error(tmp_path: Path, capsys) -> None:
     bad = tmp_path / "bad.verdict.axioms"
     bad.write_text("unexpected format line\n", encoding="utf-8")
     assert main([str(bad)]) == 1
+    assert "verdict.parse_error" in capsys.readouterr().out
+
+    mixed_bad = tmp_path / "mixed.verdict.axioms"
+    mixed_bad.write_text(
+        "axiom app::ffi::run, of the symbol `run`\naxiom malformed, bad tail\n",
+        encoding="utf-8",
+    )
+    assert main(["--allow", "verdict.foreign_axiom:app::ffi::run", str(mixed_bad)]) == 1
     assert "verdict.parse_error" in capsys.readouterr().out
 
 
@@ -89,10 +97,11 @@ unsafe extern "C" { safe fn real_ffi(); }
     (tmp_path / "Proof.antt").write_text(
         """
 -- axiom commented
-/- /- nested -/ axiom block_commented -/
+{- {- nested -} axiom block_commented -}
+lemma //-mul = ok
 from Prim.Axiom use Lem
 from Prim.Axiom use lem
-axiom my_cheat : Prop
+axiom pub my_cheat : Prop
 h = {! todo !}
 """,
         encoding="utf-8",

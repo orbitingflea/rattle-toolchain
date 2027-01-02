@@ -16,7 +16,7 @@ _RATTLE_RULES = frozenset(
     }
 )
 _VERDICT_FOREIGN_RE = re.compile(r"^axiom\s+([^,\s]+),\s*of the symbol\s+`([^`]+)`$")
-_VERDICT_LOGIC_RE = re.compile(r"^axiom\s+([A-Za-z_][A-Za-z0-9_.'-]*)$")
+_VERDICT_LOGIC_RE = re.compile(r"^axiom\s+([A-Za-z_][A-Za-z0-9_.'-]*)(?:,\s*in\s+.+)?$")
 _VERDICT_HEADER_RE = re.compile(
     r"^(?:foreign|logic)\s+axioms\s*:?$|^no\s+axioms\.?$|^\(none\)$", re.I
 )
@@ -29,10 +29,10 @@ _RT_SCAN_RE = re.compile(
     r'|\bextern\s*(?:"([^"]*)"\s*)?\{'
     r"|#\s*\[\s*test\s*\]"
 )
-_ANTT_AXIOM_RE = re.compile(r"^\s*axiom\s+([A-Za-z_][A-Za-z0-9_']*)\b")
+_ANTT_AXIOM_RE = re.compile(r"^\s*axiom\s+(?:pub\s+)?([A-Za-z_][A-Za-z0-9_']*)\b")
 _ANTT_PRIM_REF_RE = re.compile(r"\bPrim\.Axiom\.(lem|ac)\b")
 _ANTT_PRIM_IMPORT_RE = re.compile(
-    r"^\s*(?:from\s+Prim\.Axiom\s+use\s+(.+)|use\s+Prim\.Axiom(?:\.(.+))?)\s*$"
+    r"^\s*(?:from\s+Prim\.Axiom\s+use(?:\s+(.*))?|use\s+Prim\.Axiom(?:\.(\S+)|\s+as\s+\S+)?)\s*$"
 )
 _PRIM_STATEMENTS = frozenset({"Lem", "Ac", "PropResizing"})
 
@@ -85,6 +85,9 @@ def scan_verdict_axioms(path: Path, display: str) -> list[Finding]:
             findings.append(
                 _err("verdict.logic_axiom", display, lineno, item, f"Logic axiom `{item}`.")
             )
+        elif line.startswith("axiom "):
+            msg = f"Unrecognized verdict axiom line: `{line}`."
+            findings.append(_err("verdict.parse_error", display, lineno, display, msg))
         elif unrecognized is None:
             unrecognized = (lineno, line)
     if not findings and unrecognized is not None:
@@ -103,6 +106,8 @@ def _lit(node: ast.expr) -> tuple[bool, object]:
 
 def _parse_crate_ref(ref: str) -> tuple[str | None, str]:
     cleaned = ref.strip()
+    if cleaned.startswith("@//"):
+        cleaned = cleaned[1:]
     if cleaned.startswith("//"):
         body = cleaned[2:]
         if ":" in body:
@@ -275,11 +280,11 @@ def _strip_antt_blocks(text: str) -> str:
     out: list[str] = []
     i, n, depth = 0, len(text), 0
     while i < n:
-        if text.startswith("/-", i):
+        if text.startswith("{-", i):
             depth += 1
             out.append("  ")
             i += 2
-        elif depth > 0 and text.startswith("-/", i):
+        elif depth > 0 and text.startswith("-}", i):
             depth -= 1
             out.append("  ")
             i += 2
