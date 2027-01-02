@@ -419,6 +419,14 @@ def _cmd_diff(
     opts = _crate_options(args)
     backends = _parse_backends(args.backends)
     seeds = _parse_seeds(args.seeds)
+    planned_runs = sum(
+        len(seeds) if backend == "interpret" else 1 for backend in backends
+    )
+    if planned_runs < 2:
+        raise ValueError(
+            "`diff` requires at least two runs to compare; "
+            "specify multiple --backends or multiple --seeds with interpret"
+        )
     wasm_threads = _wasm_threads_flag(args)
 
     if program_args and "interpret" in backends:

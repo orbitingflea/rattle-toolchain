@@ -24,6 +24,7 @@ from xrun.locks import file_lock, remaining_timeout
 from xrun.models import (
     CompileFailure,
     MissingCapability,
+    OutcomeKind,
     RunResult,
     classify_process_exit,
     decode_output_bytes,
@@ -33,14 +34,36 @@ from xrun.models import (
 MISSING_WARN_RE = re.compile(
     r"^(?P<fn>\S+)\s+needs\s+(?P<needs>.+?)(?:,\s+which isn't supported yet.*)?$"
 )
-NODE_RUN_SCRIPT = (
-    'import { readFileSync } from "node:fs";'
-    'import { pathToFileURL } from "node:url";'
-    "const { run } = await import(pathToFileURL(process.argv[1]).href);"
-    "const bytes = readFileSync(process.argv[2]);"
-    "const args = JSON.parse(process.argv[3]);"
-    "process.exitCode = await run(bytes, { args });"
-)
+WASM_RUNNER_SCRIPT = Path(__file__).resolve().with_name("wasm_runner.mjs")
+_WASM_OUTCOME_KINDS: dict[str, OutcomeKind] = {
+    "ok": "ok",
+    "exit": "exit",
+    "abort": "abort",
+    "trap": "trap",
+}
+
+
+def _parse_wasm_outcome_file(
+    outcome_path: Path,
+) -> tuple[OutcomeKind, int | None, str]:
+    try:
+        payload = json.loads(outcome_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return ("error", None, f"invalid wasm outcome file: {exc}")
+    if not isinstance(payload, dict):
+        return ("error", None, "invalid wasm outcome file: expected JSON object")
+    raw_kind = payload.get("kind")
+    exit_code = payload.get("exit_code")
+    detail = payload.get("detail")
+    kind = _WASM_OUTCOME_KINDS.get(raw_kind) if isinstance(raw_kind, str) else None
+    if (
+        kind is None
+        or not isinstance(exit_code, int)
+        or isinstance(exit_code, bool)
+        or not isinstance(detail, str)
+    ):
+        return ("error", None, f"malformed wasm outcome payload: {payload!r}")
+    return (kind, exit_code & 0xFF, detail)
 
 
 def _parse_missing_capabilities(stderr_text: str) -> tuple[MissingCapability, ...]:
@@ -240,17 +263,17 @@ def run_wasm(
             )
 
         argv_json = json.dumps([entry.name, *args])
+        outcome_path = Path(tmp) / f"{entry.name}.outcome.json"
         run_t0 = time.monotonic()
         try:
             proc = subprocess.run(
                 [
                     node_bin,
-                    "--input-type=module",
-                    "-e",
-                    NODE_RUN_SCRIPT,
+                    str(WASM_RUNNER_SCRIPT),
                     str(host_node),
                     str(wasm_path),
                     argv_json,
+                    str(outcome_path),
                 ],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
@@ -275,16 +298,28 @@ def run_wasm(
             )
 
         run_ms = (time.monotonic() - run_t0) * 1000.0
-        kind, normalized_code = classify_process_exit(proc.returncode, wasm_host=True)
-        detail = f"exit {normalized_code}"
-        if kind == "abort":
-            detail = "aborted (132)"
-        elif kind == "trap":
-            detail = "overflowed/trapped (133)"
-        elif kind == "signal":
-            detail = f"killed by signal {abs(proc.returncode)} ({normalized_code})"
         out_str, out_raw = decode_output_bytes(proc.stdout)
         err_str, err_raw = decode_output_bytes(proc.stderr)
+        kind: OutcomeKind
+        normalized_code: int | None
+        if proc.returncode < 0:
+            kind, normalized_code = classify_process_exit(proc.returncode)
+            if kind == "abort":
+                detail = "aborted (SIGILL / 132)"
+            elif kind == "trap":
+                detail = "trapped (SIGTRAP / 133)"
+            else:
+                detail = f"killed by signal {abs(proc.returncode)} ({normalized_code})"
+        elif proc.returncode != 0:
+            kind = "error"
+            normalized_code = proc.returncode
+            detail = err_str.strip() or f"wasm host exited with {proc.returncode}"
+        elif not outcome_path.is_file():
+            kind = "error"
+            normalized_code = None
+            detail = "wasm host did not write an outcome file"
+        else:
+            kind, normalized_code, detail = _parse_wasm_outcome_file(outcome_path)
         return RunResult(
             backend="wasm",
             kind=kind,
