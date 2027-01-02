@@ -24,7 +24,7 @@ CacheTier = Literal["interface", "native", "native-o3", "interpret", "wasm"]
 _HASH_CHUNK_BYTES = 1 << 20
 _SOURCE_SUFFIXES = (".rt", ".rs")
 _CACHE_ENTRY_MARKER = ".rtest-stdlib-cache"
-_CACHE_ENTRY_MARKER_CONTENT = "rtest-stdlib-v1\n"
+_CACHE_ENTRY_MARKER_CONTENT = b"rtest-stdlib-v1\n"
 _CACHE_KEY_RE = re.compile(r"^[0-9a-f]{32}$")
 
 
@@ -52,15 +52,24 @@ class StdlibArtifacts:
 
 
 @contextmanager
-def _file_lock(lock_path: Path, *, shared: bool = False) -> Generator[None, None, None]:
+def _file_lock(
+    lock_path: Path,
+    *,
+    shared: bool = False,
+    distinct_from: tuple[int, int] | None = None,
+) -> Generator[tuple[int, int], None, None]:
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o644)
     mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
     locked = False
     try:
+        st = os.fstat(fd)
+        lock_id = (st.st_dev, st.st_ino)
+        if distinct_from is not None and lock_id == distinct_from:
+            raise RTestError(f"Refusing to nest lock on aliased lock file: {lock_path}")
         fcntl.flock(fd, mode)
         locked = True
-        yield
+        yield lock_id
     finally:
         try:
             if locked:
@@ -158,18 +167,26 @@ def _run_rattle_step(rattle_bin: Path, args: Sequence[str], *, label: str) -> No
 
 
 def _ensure_not_symlink_dir(path: Path, *, verb: str, label: str) -> None:
-    if path.is_symlink():
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode):
         raise RTestError(f"Refusing to {verb} symbolic link {label}: {path}")
-    if path.exists() and not path.is_dir():
+    if not stat.S_ISDIR(st.st_mode):
         raise RTestError(f"Refusing to {verb} non-directory {label}: {path}")
 
 
 def _has_valid_marker(cache_root: Path) -> bool:
     marker = cache_root / _CACHE_ENTRY_MARKER
-    if marker.is_symlink() or not marker.is_file():
+    try:
+        st = os.lstat(marker)
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
         return False
     try:
-        return marker.read_text(encoding="utf-8") == _CACHE_ENTRY_MARKER_CONTENT
+        return marker.read_bytes() == _CACHE_ENTRY_MARKER_CONTENT
     except OSError:
         return False
 
@@ -253,7 +270,7 @@ def _populate_stdlib_artifacts(
     tier: CacheTier,
     *,
     runtime_rt: Path | None,
-) -> None:
+) -> StdlibArtifacts:
     need_native = tier in ("native", "native-o3")
     need_mir = tier in ("interpret", "wasm")
     opt_dir = "o3" if tier == "native-o3" else "dev"
@@ -261,16 +278,25 @@ def _populate_stdlib_artifacts(
     interfaces: dict[str, Path] = {}
     codegen_interfaces: dict[str, Path] = {}
     exports: dict[str, Path] = {}
+    objects: dict[str, Path] = {}
+    mirs: dict[str, Path] = {}
+    ygg_runtime_mir: Path | None = None
 
     stdlib_dir.mkdir(parents=True, exist_ok=True)
+    if (
+        cache_root.exists()
+        and not _has_valid_marker(cache_root)
+        and any(cache_root.iterdir())
+    ):
+        raise RTestError(
+            f"Refusing to use non-empty cache entry without valid marker: {cache_root}"
+        )
     cache_root.mkdir(exist_ok=True)
     marker = cache_root / _CACHE_ENTRY_MARKER
-    if marker.is_symlink() or (marker.exists() and not marker.is_file()):
-        raise RTestError(f"Refusing to use invalid cache marker: {marker}")
     if not _has_valid_marker(cache_root):
         tmp_marker = _tmp_sibling(marker)
         try:
-            tmp_marker.write_text(_CACHE_ENTRY_MARKER_CONTENT, encoding="utf-8")
+            tmp_marker.write_bytes(_CACHE_ENTRY_MARKER_CONTENT)
             os.replace(tmp_marker, marker)
         except BaseException:
             tmp_marker.unlink(missing_ok=True)
@@ -386,6 +412,7 @@ def _populate_stdlib_artifacts(
                 except BaseException:
                     tmp_obj.unlink(missing_ok=True)
                     raise
+            objects[crate_name] = obj
 
         if need_mir:
             mir = cache_root / f"{crate_name}.mir"
@@ -411,6 +438,7 @@ def _populate_stdlib_artifacts(
                 except BaseException:
                     tmp_mir.unlink(missing_ok=True)
                     raise
+            mirs[crate_name] = mir
 
     if runtime_rt is not None:
         rt_hash = _compute_runtime_hash(key, runtime_rt)
@@ -440,6 +468,18 @@ def _populate_stdlib_artifacts(
             except BaseException:
                 tmp_rt.unlink(missing_ok=True)
                 raise
+        ygg_runtime_mir = rt_mir
+
+    return StdlibArtifacts(
+        cache_key=key,
+        cache_root=cache_root,
+        interfaces=interfaces,
+        codegen_interfaces=codegen_interfaces,
+        exports=exports,
+        objects=objects,
+        mirs=mirs,
+        ygg_runtime_mir=ygg_runtime_mir,
+    )
 
 
 @contextmanager
@@ -453,37 +493,37 @@ def ensure_stdlib_artifacts(
             raise RTestError("WebAssembly backend requires ygg-rattle-wasm directory")
         runtime_rt = env.wasm_dir / "runtime" / "ygg_runtime.rt"
 
-    key = compute_stdlib_cache_key(env.rattle_home, env.rattle_bin)
     stdlib_dir = env.build_cache_dir / "stdlib"
-    cache_root = stdlib_dir / key
     cache_lock = env.build_cache_dir / "locks" / "stdlib.lock"
+    build_lock = env.build_cache_dir / "locks" / "stdlib-build.lock"
 
-    while True:
-        with _file_lock(cache_lock, shared=True):
-            _ensure_not_symlink_dir(stdlib_dir, verb="use", label="cache directory")
-            _ensure_not_symlink_dir(cache_root, verb="use", label="cache entry")
-            artifacts = _try_load_cached_artifacts(
-                cache_root, key, tier, runtime_rt=runtime_rt
-            )
-            if artifacts is not None:
-                yield artifacts
-                return
-
-        with _file_lock(cache_lock, shared=False):
-            _ensure_not_symlink_dir(stdlib_dir, verb="use", label="cache directory")
-            _ensure_not_symlink_dir(cache_root, verb="use", label="cache entry")
-            if (
-                _try_load_cached_artifacts(cache_root, key, tier, runtime_rt=runtime_rt)
-                is None
-            ):
-                _populate_stdlib_artifacts(
-                    env,
-                    stdlib_dir,
-                    cache_root,
-                    key,
-                    tier,
-                    runtime_rt=runtime_rt,
+    with _file_lock(cache_lock, shared=True) as cache_lock_id:
+        key = compute_stdlib_cache_key(env.rattle_home, env.rattle_bin)
+        cache_root = stdlib_dir / key
+        _ensure_not_symlink_dir(stdlib_dir, verb="use", label="cache directory")
+        _ensure_not_symlink_dir(cache_root, verb="use", label="cache entry")
+        artifacts = _try_load_cached_artifacts(
+            cache_root, key, tier, runtime_rt=runtime_rt
+        )
+        if artifacts is None:
+            with _file_lock(build_lock, shared=False, distinct_from=cache_lock_id):
+                key = compute_stdlib_cache_key(env.rattle_home, env.rattle_bin)
+                cache_root = stdlib_dir / key
+                _ensure_not_symlink_dir(stdlib_dir, verb="use", label="cache directory")
+                _ensure_not_symlink_dir(cache_root, verb="use", label="cache entry")
+                artifacts = _try_load_cached_artifacts(
+                    cache_root, key, tier, runtime_rt=runtime_rt
                 )
+                if artifacts is None:
+                    artifacts = _populate_stdlib_artifacts(
+                        env,
+                        stdlib_dir,
+                        cache_root,
+                        key,
+                        tier,
+                        runtime_rt=runtime_rt,
+                    )
+        yield artifacts
 
 
 def clean_build_cache(cache_dir: Path) -> bool:

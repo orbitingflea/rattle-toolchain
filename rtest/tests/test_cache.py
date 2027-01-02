@@ -135,6 +135,10 @@ def test_clean_build_cache_removes_only_marked_cache_entries(tmp_path: Path) -> 
     unmarked_hex_dir.mkdir()
     (unmarked_hex_dir / "keep.txt").write_text("not a cache entry\n", encoding="utf-8")
 
+    invalid_utf8_dir = stdlib_dir / ("c" * 32)
+    invalid_utf8_dir.mkdir()
+    (invalid_utf8_dir / ".rtest-stdlib-cache").write_bytes(b"\xff\xfe\x00")
+
     outside = tmp_path / "outside-target"
     outside.mkdir()
     (outside / "safe.txt").write_text("safe\n", encoding="utf-8")
@@ -146,10 +150,34 @@ def test_clean_build_cache_removes_only_marked_cache_entries(tmp_path: Path) -> 
     assert unrelated_file.is_file()
     assert (unrelated_dir / "data.txt").is_file()
     assert (unmarked_hex_dir / "keep.txt").is_file()
+    assert (invalid_utf8_dir / ".rtest-stdlib-cache").is_file()
     assert symlink_hex_entry.is_symlink()
     assert (outside / "safe.txt").is_file()
 
     assert clean_build_cache(build_cache) is False
+
+
+def test_ensure_stdlib_artifacts_refuses_non_empty_unmarked_entry(
+    tmp_path: Path,
+) -> None:
+    home = _make_fake_toolchain(tmp_path)
+    build_cache = tmp_path / "build-cache"
+    env = _make_env(home, build_cache)
+    key = compute_stdlib_cache_key(home, env.rattle_bin)
+    existing = build_cache / "stdlib" / key
+    existing.mkdir(parents=True)
+    precious = existing / "unrelated.txt"
+    precious.write_text("do not adopt\n", encoding="utf-8")
+
+    with (
+        pytest.raises(RTestError, match="without valid marker"),
+        ensure_stdlib_artifacts(env, tier="interface"),
+    ):
+        pass
+
+    assert not (existing / ".rtest-stdlib-cache").exists()
+    assert clean_build_cache(build_cache) is False
+    assert precious.is_file()
 
 
 def test_clean_build_cache_nonexistent_or_foreign_stdlib_does_not_create_locks(
@@ -205,12 +233,14 @@ def test_concurrent_readers_share_stdlib_cache_lock(tmp_path: Path) -> None:
     build_cache = tmp_path / "build-cache"
     env = _make_env(home, build_cache)
 
-    barrier = threading.Barrier(2, timeout=5.0)
+    start_together = threading.Barrier(2, timeout=5.0)
+    hold_together = threading.Barrier(2, timeout=5.0)
 
     def _reader() -> None:
+        start_together.wait()
         with ensure_stdlib_artifacts(env, tier="interface") as stdlib:
             assert stdlib.interfaces["std"].is_file()
-            barrier.wait()
+            hold_together.wait()
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         f1 = pool.submit(_reader)
@@ -283,19 +313,35 @@ def test_cli_interpret_run_holds_cache_lock_against_concurrent_clean(
             time.sleep(0.02)
         assert ready_flag.exists(), "interpret step did not start in time"
 
+        clean_ready = tmp_path / "clean.ready"
         clean_proc = subprocess.Popen(
             [
                 sys.executable,
-                str(_CLI),
+                "-c",
+                (
+                    "import pathlib, sys; "
+                    "from rtest.cli import main; "
+                    "pathlib.Path(sys.argv[1]).write_text('go', encoding='utf-8'); "
+                    "sys.exit(main(sys.argv[2:]))"
+                ),
+                str(clean_ready),
                 "cache",
                 "clean",
                 "--build-cache-dir",
                 str(build_cache),
             ],
+            cwd=str(_REPO_ROOT),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
         )
+        clean_deadline = time.monotonic() + 10.0
+        while not clean_ready.exists() and time.monotonic() < clean_deadline:
+            assert clean_proc.poll() is None, (
+                clean_proc.stderr.read() if clean_proc.stderr else ""
+            )
+            time.sleep(0.01)
+        assert clean_ready.exists(), "cache clean process did not reach entry point"
         time.sleep(0.25)
         assert clean_proc.poll() is None, (
             "cache clean proceeded while interpret run was active"
