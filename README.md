@@ -16,6 +16,15 @@ Each GitHub Release publishes:
 - `ygg-rattle-wasm-<commit>.tar.gz` — extracts under `ygg-rattle-wasm-<commit>/` with the pinned source archive of `ygg-rattle-wasm` (requires Node >= 22.6).
 - `SHA256SUMS.txt` — SHA-256 checksums for the release archives.
 
+## Soundness Audit (`rattle-audit`)
+
+`rattle-audit` inspects Bazel `BUILD`/`BUILD.bazel`, Rattle `.rt`, AnTT `.antt`, and compiler-generated `.axioms` (including `.verdict.axioms`) files for explicit proof escapes (`proved = False`, `unproved`, `unproved_tests`, `rattle_join`, AnTT `axiom` and `{! ... !}` holes), trust boundaries (`axioms`, `cc_deps`/`rust_deps`, foreign `extern` blocks, `Prim.Axiom`), and stale `--allow` entries.
+
+```sh
+python3 -m pip install -e .
+rattle-audit path/to/rattle-workspace --json
+```
+
 ## Licenses
 
 - Rattle compiler, standard library, and checked proof archives: Apache-2.0 (`LICENSES/Apache-2.0.txt`, `NOTICE`, `LICENSES/NOTICE-rattle-root.txt`, `LICENSES/NOTICE-rattle.txt`, `LICENSES/NOTICE-antt.md`, `LICENSES/NOTICE-antt-mathlib.md`, `LICENSES/NOTICE-x86.txt`, `LICENSES/NOTICE-x86-user.txt`, `LICENSES/NOTICE-x86-run.txt`).
