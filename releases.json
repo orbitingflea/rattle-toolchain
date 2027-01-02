@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "repository": "orbitingflea/rattle-toolchain",
+  "default_release": "rattle-3237c1496-wasm-4e50ba7",
+  "releases": {
+    "rattle-3237c1496-wasm-4e50ba7": {
+      "platform": "x86_64-linux",
+      "upstream": {
+        "rattle": {
+          "repo": "https://github.com/anthropics/rattle",
+          "commit": "3237c1496bb7566637d2bacf51c67d8c984d4e56",
+          "license": "Apache-2.0"
+        },
+        "ygg_rattle_wasm": {
+          "repo": "https://github.com/mozabes/ygg-rattle-wasm",
+          "commit": "4e50ba7c34d15c802cc1a7778440138b715a2aab",
+          "license": "MIT"
+        }
+      },
+      "checksums_file": "SHA256SUMS.txt",
+      "assets": {
+        "compiler": {
+          "filename": "rattle-compiler-3237c1496-x86_64-linux.tar.zst",
+          "sha256": "e4248ab7a923afc3f33580f912369f1a35b975ba89413018639951cb0d99f968",
+          "size": 38787560,
+          "extract_root": "rattle-3237c1496"
+        },
+        "checked": {
+          "filename": "rattle-checked-3237c1496-x86_64-linux.tar.zst",
+          "sha256": "3dddeac7b6a5274433ddf7e79bd86def1d09c1df9415e5579da17a01b29623a9",
+          "size": 363801945,
+          "extract_root": ""
+        },
+        "wasm": {
+          "filename": "ygg-rattle-wasm-4e50ba7.tar.gz",
+          "sha256": "2fbdeed3dbf000c9c59af2e9fbbd437ce92d57d6fc5bee4f8305536ae84c70bc",
+          "size": 122958,
+          "extract_root": "ygg-rattle-wasm-4e50ba7"
+        }
+      }
+    }
+  }
+}
