@@ -93,7 +93,7 @@ unsafe extern "C" { safe fn real_ffi(); }
 lemma //-mul = ok
 from Prim.Axiom use Lem
 from Prim.Axiom use lem
-ref = Prim.Axiom.lem'
+ref = Prim.Axiom.lem' + Prim.Axiom.lemα
 axiom pub my_cheat' : Prop
 axiom foo-bar : Prop
 axiom α-zero : Prop
@@ -107,6 +107,9 @@ h = {! todo !}
         'rattle_library(name = "linked_crate", proved = False)\n', encoding="utf-8"
     )
     (ws / "BUILD.bazel").symlink_to(templates / "shared.bzl.build")
+    (ws / "real_dir").mkdir()
+    (ws / "real_dir" / "Sub.antt").write_text("axiom sub_ax : Prop\n", encoding="utf-8")
+    (ws / "alias").symlink_to(ws / "real_dir", target_is_directory=True)
     (ws / "loop").symlink_to(ws, target_is_directory=True)
 
     outside = tmp_path / "outside"
@@ -123,9 +126,12 @@ h = {! todo !}
         ("antt.axiom", "my_cheat'"),
         ("antt.axiom", "foo-bar"),
         ("antt.axiom", "α-zero"),
+        ("antt.axiom", "sub_ax"),
         ("antt.hole", "{!...!}"),
         ("bazel.proved_false", "linked_crate"),
     }
+    sub_finding = next(f for f in report.findings if f.subject == "sub_ax")
+    assert sub_finding.path == "real_dir/Sub.antt"
 
     direct = audit_paths((ws / "BUILD.bazel",))
     assert {(f.rule, f.subject) for f in direct.findings} == {

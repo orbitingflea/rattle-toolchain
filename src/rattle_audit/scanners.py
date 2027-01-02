@@ -29,7 +29,7 @@ _RT_SCAN_RE = re.compile(
     r'|\bextern\s*(?:"([^"]*)"\s*)?\{'
 )
 _ANTT_AXIOM_RE = re.compile(r"^\s*axiom\s+(?:pub\s+)?([^\s:({[]+)")
-_ANTT_PRIM_REF_RE = re.compile(r"\bPrim\.Axiom\.(lem|ac)(?![A-Za-z0-9_'-])")
+_ANTT_PRIM_REF_RE = re.compile(r"\bPrim\.Axiom\.(lem|ac)(?![\w'-])")
 _ANTT_PRIM_IMPORT_RE = re.compile(
     r"^\s*(?:from\s+Prim\.Axiom\s+use(?:\s+(.*))?|use\s+Prim\.Axiom(?:\.(\S+)|\s+as\s+\S+)?)\s*$"
 )

@@ -121,28 +121,19 @@ def _collect_files(paths: tuple[Path, ...], exclude: tuple[str, ...]) -> list[tu
         elif root.is_dir():
             base = shared_base or root
             real_root = root.resolve()
-            root_st = real_root.stat()
-            visited_dirs: set[tuple[int, int]] = {(root_st.st_dev, root_st.st_ino)}
             for dirpath, dirnames, filenames in os.walk(
-                root, followlinks=True, onerror=_raise_walk_error
+                root, followlinks=False, onerror=_raise_walk_error
             ):
                 cur = Path(dirpath)
                 rel = cur.relative_to(root)
-                kept_dirs: list[str] = []
-                for d in sorted(dirnames):
-                    if any(
+                dirnames[:] = [
+                    d
+                    for d in sorted(dirnames)
+                    if not (cur / d).is_symlink()
+                    and not any(
                         fnmatchcase(d, p) or fnmatchcase((rel / d).as_posix(), p) for p in exclude
-                    ):
-                        continue
-                    real_d = (cur / d).resolve()
-                    if not real_d.is_relative_to(real_root):
-                        continue
-                    dst = real_d.stat()
-                    key = (dst.st_dev, dst.st_ino)
-                    if key not in visited_dirs:
-                        visited_dirs.add(key)
-                        kept_dirs.append(d)
-                dirnames[:] = kept_dirs
+                    )
+                ]
                 for fname in sorted(filenames):
                     if fname == "BUILD" and _is_contained_file(cur / "BUILD.bazel", real_root):
                         continue
