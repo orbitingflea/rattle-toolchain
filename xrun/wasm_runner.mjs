@@ -59,6 +59,19 @@ function formatOutcome(end) {
       detail: `overflowed/trapped (133)${suffix}`,
     };
   }
+  if (typeof end.error === "string") {
+    const firstLine = end.error.split("\n", 1)[0];
+    if (/^RuntimeError(?::|$)/.test(firstLine)) {
+      const text = firstLine.replace(/^RuntimeError(?::\s*)?/, "");
+      return {
+        kind: "trap",
+        exit_code: 133,
+        detail: text
+          ? `overflowed/trapped (133): ${text}`
+          : "overflowed/trapped (133)",
+      };
+    }
+  }
   throw new Error(end.error ?? "wasm execution failed");
 }
 

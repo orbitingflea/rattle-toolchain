@@ -316,6 +316,9 @@ export function createPool(module, { onEnd }) {
       if (mode === "threaded-exit-132") onEnd({ status: 132 });
       else if (mode === "threaded-abort") onEnd({ kind: 0, text: "thread panic" });
       else if (mode === "threaded-trap") onEnd({ kind: 1, text: "ran out of stack" });
+      else if (mode === "threaded-runtime-trap") {
+        onEnd({ error: "RuntimeError: divide by zero\n    at wasm://wasm/0:1:1" });
+      }
       else onEnd({ status: 0 });
     },
   };
@@ -379,6 +382,7 @@ globalThis.WebAssembly = {
         ("threaded-exit-132", "exit", 132),
         ("threaded-abort", "abort", 132),
         ("threaded-trap", "trap", 133),
+        ("threaded-runtime-trap", "trap", 133),
     ]
     for mode, expected_kind, expected_code in cases:
         prog = tmp_path / f"structured_{mode.replace('-', '_')}.rt"
