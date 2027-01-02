@@ -40,6 +40,10 @@ def test_parse_components_and_shell_quoting() -> None:
     assert parse_components("all") == ("compiler", "checked", "wasm")
     with pytest.raises(CacheError, match="Unknown component"):
         parse_components("compiler,bogus")
+    with pytest.raises(CacheError, match="Unknown component"):
+        parse_components("all,bogus")
+    with pytest.raises(CacheError, match="No components specified"):
+        parse_components(" , ")
 
     formatted = format_shell_env({"RATTLE_HOME": "/tmp/with space/rattle's"})
     assert formatted == "export RATTLE_HOME='/tmp/with space/rattle'\"'\"'s'\n"

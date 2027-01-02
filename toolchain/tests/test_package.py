@@ -89,11 +89,15 @@ def test_package_preserves_dotfiles_and_blocks_escapes_and_nested_out_dir(
     tmp_path: Path,
 ) -> None:
     rattle_dir, wasm_dir = create_synthetic_upstreams(tmp_path)
-    (wasm_dir / ".config").write_text("dot\n", encoding="utf-8")
-    (wasm_dir / "config").write_text("plain\n", encoding="utf-8")
+    (wasm_dir / "src" / ".config").write_text("dot\n", encoding="utf-8")
+    (wasm_dir / "src" / "config").write_text("plain\n", encoding="utf-8")
+    (wasm_dir / ".env").write_text("SECRET=1\n", encoding="utf-8")
     (wasm_dir / ".git" / "HEAD").unlink()
     (wasm_dir / ".git").rmdir()
     (wasm_dir / ".git").write_text("gitdir: /work/host/path\n", encoding="utf-8")
+    (rattle_dir / "rattle" / "library" / "core" / "BUILD.bazel").write_text(
+        "# bazel\n", encoding="utf-8"
+    )
 
     with pytest.raises(PackageError, match="must not be inside"):
         package_release(
@@ -116,9 +120,15 @@ def test_package_preserves_dotfiles_and_blocks_escapes_and_nested_out_dir(
     wasm_archive = out_dir / res.release.assets["wasm"].filename
     with open_archive_stream(wasm_archive) as tf:
         wasm_names = {m.name for m in tf}
-    assert f"ygg-rattle-wasm-{WASM_COMMIT[:7]}/.config" in wasm_names
-    assert f"ygg-rattle-wasm-{WASM_COMMIT[:7]}/config" in wasm_names
+    assert f"ygg-rattle-wasm-{WASM_COMMIT[:7]}/src/.config" in wasm_names
+    assert f"ygg-rattle-wasm-{WASM_COMMIT[:7]}/src/config" in wasm_names
     assert f"ygg-rattle-wasm-{WASM_COMMIT[:7]}/.git" not in wasm_names
+    assert f"ygg-rattle-wasm-{WASM_COMMIT[:7]}/.env" not in wasm_names
+
+    compiler_archive = out_dir / res.release.assets["compiler"].filename
+    with open_archive_stream(compiler_archive) as tf:
+        compiler_names = {m.name for m in tf}
+    assert f"rattle-{RATTLE_COMMIT[:9]}/library/core/BUILD.bazel" not in compiler_names
 
     outside = tmp_path / "secret.txt"
     outside.write_text("outside\n", encoding="utf-8")

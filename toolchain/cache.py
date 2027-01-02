@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import http.client
 import os
 import shlex
 import shutil
@@ -60,13 +61,18 @@ def parse_components(raw: str | Sequence[str]) -> tuple[str, ...]:
         tokens = [tok.strip() for tok in raw.split(",") if tok.strip()]
     else:
         tokens = [tok.strip() for item in raw for tok in item.split(",") if tok.strip()]
-    if not tokens or "all" in tokens:
-        return COMPONENTS
-    unknown = sorted(set(tokens) - set(COMPONENTS))
+    if not tokens:
+        raise CacheError(
+            f"No components specified (valid: {', '.join(COMPONENTS)}, all)"
+        )
+    valid = set(COMPONENTS) | {"all"}
+    unknown = sorted(set(tokens) - valid)
     if unknown:
         raise CacheError(
             f"Unknown component(s): {', '.join(unknown)} (valid: {', '.join(COMPONENTS)}, all)"
         )
+    if "all" in tokens:
+        return COMPONENTS
     return tuple(comp for comp in COMPONENTS if comp in tokens)
 
 
@@ -105,7 +111,13 @@ def fetch_text_url(url: str, *, retries: int = 3, timeout: float = 30.0) -> str:
             )
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return resp.read().decode("utf-8")
-        except (urllib.error.URLError, TimeoutError, OSError, UnicodeDecodeError) as exc:
+        except (
+            urllib.error.URLError,
+            http.client.HTTPException,
+            TimeoutError,
+            OSError,
+            UnicodeDecodeError,
+        ) as exc:
             last_error = exc
             if isinstance(exc, UnicodeDecodeError):
                 break
@@ -164,7 +176,12 @@ def download_verified_file(
         except CacheError:
             tmp_path.unlink(missing_ok=True)
             raise
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except (
+            urllib.error.URLError,
+            http.client.HTTPException,
+            TimeoutError,
+            OSError,
+        ) as exc:
             tmp_path.unlink(missing_ok=True)
             last_error = exc
             if attempt < retries:

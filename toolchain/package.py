@@ -31,8 +31,10 @@ from .manifest import (
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _SAFE_TAG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _CHECKED_FILE_RE = re.compile(r"^[0-9a-f]{64}\.tar$")
-_WASM_EXCLUDE_DIRS = frozenset({".git", "node_modules", "build", "__pycache__"})
-_WASM_EXCLUDE_FILES = frozenset({".git", ".DS_Store"})
+_WASM_ROOT_FILES: tuple[str, ...] = ("LICENSE", "README.md", "package.json")
+_WASM_ROOT_DIRS: tuple[str, ...] = ("host", "runtime", "src")
+_WASM_EXCLUDE_DIRS = frozenset({"__pycache__"})
+_WASM_EXCLUDE_FILES = frozenset({".DS_Store"})
 
 
 class PackageError(RuntimeError):
@@ -255,12 +257,15 @@ def _build_compiler_entries(
         f"{extract_root}/library": None,
     }
     for crate in STDLIB_CRATES:
-        crate_dir = pkg_dir / "library" / crate
-        if not (crate_dir / "src" / "lib.rt").is_file():
-            raise PackageError(f"Missing standard library crate entry: {crate_dir / 'src' / 'lib.rt'}")
+        crate_src = pkg_dir / "library" / crate / "src"
+        if not (crate_src / "lib.rt").is_file():
+            raise PackageError(
+                f"Missing standard library crate entry: {crate_src / 'lib.rt'}"
+            )
+        entries[f"{extract_root}/library/{crate}"] = None
         for arc, src in _collect_dereferenced_entries(
-            crate_dir,
-            f"{extract_root}/library/{crate}",
+            crate_src,
+            f"{extract_root}/library/{crate}/src",
             boundary_dir=rattle_dir,
         ):
             entries[arc] = src
@@ -313,12 +318,35 @@ def _build_wasm_entries(wasm_dir: Path, extract_root: str) -> list[tuple[str, Pa
     for rel in ("LICENSE", "package.json", "src/cli.ts", "host/node.js", "runtime/ygg_runtime.rt"):
         if not (wasm_dir / rel).is_file():
             raise PackageError(f"Missing required ygg-rattle-wasm file: {wasm_dir / rel}")
-    return _collect_dereferenced_entries(
-        wasm_dir,
-        extract_root,
-        exclude_dirs=_WASM_EXCLUDE_DIRS,
-        exclude_files=_WASM_EXCLUDE_FILES,
-    )
+
+    wasm_root = wasm_dir.resolve()
+    entries: dict[str, Path | None] = {extract_root: None}
+
+    for filename in _WASM_ROOT_FILES:
+        candidate = wasm_dir / filename
+        if not candidate.exists():
+            continue
+        resolved = candidate.resolve()
+        if not resolved.is_file():
+            raise PackageError(f"Expected regular file in ygg-rattle-wasm: {candidate}")
+        if not resolved.is_relative_to(wasm_root):
+            raise PackageError(f"File symlink escapes source tree: {candidate} -> {resolved}")
+        entries[f"{extract_root}/{filename}"] = resolved
+
+    for dirname in _WASM_ROOT_DIRS:
+        sub = wasm_dir / dirname
+        if not sub.is_dir():
+            raise PackageError(f"Missing required ygg-rattle-wasm directory: {sub}")
+        for arc, src in _collect_dereferenced_entries(
+            sub,
+            f"{extract_root}/{dirname}",
+            boundary_dir=wasm_dir,
+            exclude_dirs=_WASM_EXCLUDE_DIRS,
+            exclude_files=_WASM_EXCLUDE_FILES,
+        ):
+            entries[arc] = src
+
+    return sorted(entries.items(), key=lambda pair: pair[0])
 
 
 def package_release(
