@@ -73,6 +73,18 @@ def test_stdlib_cache_reuses_and_invalidates(
     key2 = compute_stdlib_cache_key(fake_toolchain)
     assert key2 != key1
 
+    ext_mod = tmp_path / "ext_stdlib_mod"
+    ext_mod.mkdir()
+    ext_rt = ext_mod / "extra.rt"
+    ext_rt.write_text("fn ext1() {}\n", encoding="utf-8")
+    core_dir = fake_toolchain.library_dir / "core" / "src"
+    (core_dir / "linked_mod").symlink_to(ext_mod, target_is_directory=True)
+    (core_dir / "self_cycle").symlink_to(core_dir, target_is_directory=True)
+    key_link1 = compute_stdlib_cache_key(fake_toolchain)
+    ext_rt.write_text("fn ext2() {}\n", encoding="utf-8")
+    key_link2 = compute_stdlib_cache_key(fake_toolchain)
+    assert key_link2 != key_link1
+
     cleaned = clean_cache(fake_toolchain)
     assert not cleaned.exists()
 

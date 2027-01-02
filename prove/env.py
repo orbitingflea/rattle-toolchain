@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import os
 import shutil
 import subprocess
@@ -10,8 +9,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from toolchain.archive import ArchiveError, sha256_file
+from toolchain.archive import ArchiveError
 from toolchain.cache import CacheError, default_cache_dir, resolve_toolchain_env
+from toolchain.common import compute_stdlib_fingerprint, file_lock
 from toolchain.manifest import ManifestError, load_manifest
 
 from .checked import CheckedStore
@@ -20,7 +20,6 @@ from .models import (
     STDLIB_DEPS,
     STDLIB_ORDER,
     ProveError,
-    exclusive_lock,
     expand_stdlib_deps,
 )
 
@@ -141,17 +140,15 @@ def resolve_prove_env(
 
 
 def _stdlib_fingerprint(rattle_bin: Path, rattle_home: Path) -> str:
-    digest = hashlib.sha256()
-    digest.update(sha256_file(rattle_bin).encode("ascii"))
-    digest.update(b"\n")
-    for crate in STDLIB_ORDER:
-        src_dir = rattle_home / "library" / crate / "src"
-        if not (src_dir / "lib.rt").is_file():
-            raise ProveError(f"Missing stdlib crate source: {src_dir / 'lib.rt'}")
-        for path in sorted(p for p in src_dir.rglob("*") if p.is_file()):
-            rel = path.relative_to(rattle_home).as_posix()
-            digest.update(f"{rel}:{sha256_file(path)}\n".encode("ascii"))
-    return digest.hexdigest()[:16]
+    return compute_stdlib_fingerprint(
+        rattle_bin,
+        rattle_home / "library",
+        namespace="prove-stdlib-v1",
+        suffixes=None,
+        length=16,
+        require_lib_rt=True,
+        error_type=ProveError,
+    )
 
 
 def ensure_stdlib_interfaces(
@@ -164,7 +161,7 @@ def ensure_stdlib_interfaces(
     lock_path = env.cache_root / "locks" / f"stdlib-ifaces-{fingerprint}.lock"
 
     results: dict[str, tuple[Path, Path]] = {}
-    with exclusive_lock(lock_path):
+    with file_lock(lock_path, error_type=ProveError):
         iface_root.mkdir(parents=True, exist_ok=True)
         for crate in closure:
             rti = iface_root / f"{crate}.rti"

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import os
 import shutil
 import stat
@@ -16,8 +15,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from toolchain.common import (
+    ALL_LIBRARY_CRATES as LIBRARY_CRATES_ARG,
+)
+from toolchain.common import (
+    STDLIB_CRATES,
+    STDLIB_DEPS,
+    compute_stdlib_fingerprint,
+)
 from xrun.env import ToolchainError, ToolchainPaths
-from xrun.graph import STDLIB_CRATES, STDLIB_DEPS
 from xrun.locks import file_lock, remaining_timeout
 
 StdlibProfile = Literal["dev", "o3"]
@@ -25,7 +31,6 @@ CACHE_SCHEMA_VERSION = "v1"
 CACHE_MARKER_NAME = ".rattle-xrun-cache"
 CACHE_MARKER_CONTENT = "rattle-xrun-stdlib-cache-v1\n"
 CACHE_MARKER_BYTES = CACHE_MARKER_CONTENT.encode("utf-8")
-LIBRARY_CRATES_ARG = ",".join(STDLIB_CRATES)
 
 
 @dataclass(frozen=True)
@@ -40,37 +45,22 @@ class StdlibArtifacts:
     mirs: dict[str, Path]
 
 
-def _sha256_file(path: Path) -> str:
-    hasher = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1 << 20), b""):
-            hasher.update(chunk)
-    return hasher.hexdigest()
-
-
 def compute_stdlib_cache_key(
     paths: ToolchainPaths,
     *,
     max_type_depth: int | None = None,
 ) -> str:
     """Hash compiler binary, stdlib sources, and type-depth limit into a cache key."""
-    hasher = hashlib.sha256()
-    hasher.update(f"schema:{CACHE_SCHEMA_VERSION}\n".encode())
-    hasher.update(f"compiler:{_sha256_file(paths.rattle_bin)}\n".encode())
-    if max_type_depth is not None:
-        hasher.update(f"max_type_depth:{max_type_depth}\n".encode())
-
-    for crate in STDLIB_CRATES:
-        crate_src = paths.library_dir / crate / "src"
-        files = sorted(
-            p
-            for p in crate_src.rglob("*")
-            if p.is_file() and p.suffix in (".rt", ".rs")
-        )
-        for file_path in files:
-            rel = file_path.relative_to(paths.library_dir).as_posix()
-            hasher.update(f"file:{rel}:{_sha256_file(file_path)}\n".encode())
-    return hasher.hexdigest()[:24]
+    extra = (
+        (("max_type_depth", str(max_type_depth)),) if max_type_depth is not None else ()
+    )
+    return compute_stdlib_fingerprint(
+        paths.rattle_bin,
+        paths.library_dir,
+        namespace=f"xrun-stdlib-{CACHE_SCHEMA_VERSION}",
+        extra=extra,
+        length=24,
+    )
 
 
 def _run_rattle(

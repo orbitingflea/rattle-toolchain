@@ -7,25 +7,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-STDLIB_CRATES: tuple[str, ...] = (
-    "core",
-    "os",
-    "access",
-    "heap",
-    "global",
-    "alloc",
-    "std",
-)
-
-STDLIB_DEPS: dict[str, tuple[str, ...]] = {
-    "core": (),
-    "os": ("core",),
-    "access": ("core", "os"),
-    "heap": ("core", "access", "os"),
-    "global": ("core",),
-    "alloc": ("core", "global"),
-    "std": ("core", "access", "alloc", "global", "heap", "os"),
-}
+from toolchain.common import STDLIB_CRATES, STDLIB_DEPS
 
 DEFAULT_USER_STDLIB_DEPS: tuple[str, ...] = ("core", "std")
 CRATE_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")

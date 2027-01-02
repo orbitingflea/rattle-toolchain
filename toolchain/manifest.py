@@ -8,16 +8,23 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .common import STDLIB_CRATES
+
+__all__ = [
+    "COMPONENTS",
+    "STDLIB_CRATES",
+    "AssetSpec",
+    "Manifest",
+    "ManifestError",
+    "ReleaseSpec",
+    "UpstreamSpec",
+    "default_manifest_path",
+    "default_repo_root",
+    "load_manifest",
+    "verify_repo_notices",
+]
+
 COMPONENTS: tuple[str, ...] = ("compiler", "checked", "wasm")
-STDLIB_CRATES: tuple[str, ...] = (
-    "access",
-    "alloc",
-    "core",
-    "global",
-    "heap",
-    "os",
-    "std",
-)
 
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")

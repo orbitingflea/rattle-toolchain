@@ -3,17 +3,11 @@
 from __future__ import annotations
 
 import os
-import re
-import shutil
-import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from xrun.graph import STDLIB_CRATES
-
-MIN_NODE_VERSION = (22, 6)
-NODE_VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)(?:\.(\d+))?")
+from toolchain.common import STDLIB_CRATES, detect_node_version
 
 
 class ToolchainError(RuntimeError):
@@ -155,31 +149,5 @@ def require_wasm(paths: ToolchainPaths) -> tuple[Path, Path, str]:
     if not host_node.is_file():
         raise ToolchainError(f"ygg-rattle-wasm Node host not found: {host_node}")
 
-    node_bin = shutil.which("node")
-    if node_bin is None:
-        raise ToolchainError(
-            "Node.js (>= 22.6) is required for the wasm backend, but `node` is missing"
-        )
-
-    proc = subprocess.run(
-        [node_bin, "--version"],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=10,
-    )
-    if proc.returncode != 0:
-        raise ToolchainError(f"Failed to query Node.js version: {proc.stderr.strip()}")
-    match = NODE_VERSION_RE.match(proc.stdout.strip())
-    if match is None:
-        raise ToolchainError(
-            f"Could not parse Node.js version: {proc.stdout.strip()!r}"
-        )
-    version = (int(match.group(1)), int(match.group(2)))
-    if version < MIN_NODE_VERSION:
-        raise ToolchainError(
-            f"Node.js >= {MIN_NODE_VERSION[0]}.{MIN_NODE_VERSION[1]} is required for "
-            f"ygg-rattle-wasm, found {proc.stdout.strip()}"
-        )
+    node_bin, _ = detect_node_version(error_type=ToolchainError)
     return paths.wasm_dir, paths.wasm_cli, node_bin

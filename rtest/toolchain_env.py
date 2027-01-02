@@ -3,29 +3,27 @@
 from __future__ import annotations
 
 import os
-import re
-import shutil
-import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from toolchain.common import (
+    ALL_LIBRARY_CRATES,
+    STDLIB_DAG,
+    detect_node_version,
+)
+from toolchain.common import STDLIB_CRATES as STDLIB_NAMES
+
 from .models import BackendName, RTestError
 
-STDLIB_DAG: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("core", ()),
-    ("os", ("core",)),
-    ("access", ("core", "os")),
-    ("heap", ("core", "access", "os")),
-    ("global", ("core",)),
-    ("alloc", ("core", "global")),
-    ("std", ("core", "access", "alloc", "global", "heap", "os")),
-)
-STDLIB_NAMES: tuple[str, ...] = tuple(name for name, _ in STDLIB_DAG)
-ALL_LIBRARY_CRATES: str = ",".join(STDLIB_NAMES)
-
-_NODE_VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)")
-_MIN_NODE_VERSION = (22, 6, 0)
+__all__ = [
+    "ALL_LIBRARY_CRATES",
+    "STDLIB_DAG",
+    "STDLIB_NAMES",
+    "ToolchainEnv",
+    "default_build_cache_dir",
+    "resolve_environment",
+]
 
 
 @dataclass(frozen=True)
@@ -50,32 +48,6 @@ def default_build_cache_dir(explicit: Path | None = None) -> Path:
     if xdg:
         return (Path(xdg).expanduser() / "rattle-test").resolve()
     return (Path.home() / ".cache" / "rattle-test").resolve()
-
-
-def detect_node_binary() -> tuple[str, tuple[int, int, int]]:
-    """Locate Node >= 22.6 on PATH or fail loudly."""
-    node = shutil.which("node")
-    if not node:
-        raise RTestError("WebAssembly backend requires `node` (>= 22.6) on PATH")
-    proc = subprocess.run(
-        [node, "--version"],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        raise RTestError(f"Failed to query Node version: {proc.stderr.strip()}")
-    match = _NODE_VERSION_RE.match(proc.stdout.strip())
-    if not match:
-        raise RTestError(f"Unrecognized Node version output: {proc.stdout.strip()!r}")
-    version = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
-    if version < _MIN_NODE_VERSION:
-        ver_str = ".".join(str(part) for part in version)
-        raise RTestError(
-            f"WebAssembly backend requires Node >= 22.6.0 (found {ver_str})"
-        )
-    return node, version
 
 
 def _validate_rattle_home(rattle_home: Path) -> Path:
@@ -152,7 +124,7 @@ def resolve_environment(
     need_wasm = backend == "wasm"
     node_bin: str | None = None
     if need_wasm:
-        node_bin, _ = detect_node_binary()
+        node_bin, _ = detect_node_version(error_type=RTestError)
 
     resolved_rattle: Path | None = None
     if rattle_home is not None:

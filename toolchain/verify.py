@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import os
-import re
-import shutil
 import subprocess
 import tempfile
 from collections.abc import Sequence
@@ -20,6 +18,7 @@ from .archive import (
     safe_extract,
 )
 from .cache import CacheError, ensure_archive, fetch_text_url
+from .common import detect_node_version
 from .manifest import (
     COMPONENTS,
     Manifest,
@@ -28,7 +27,6 @@ from .manifest import (
     verify_repo_notices,
 )
 
-_NODE_VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)")
 _SMOKE_RATTLE_SRC = "pub fn add(a: u64, b: u64) -> u64 {\n    a + b\n}\n"
 _NODE_WASM_CHECK_JS = """
 const fs = require("node:fs");
@@ -96,25 +94,6 @@ class VerificationReport:
         }
 
 
-def _detect_node_version() -> tuple[str, tuple[int, int, int]] | None:
-    node = shutil.which("node")
-    if not node:
-        return None
-    proc = subprocess.run(
-        [node, "--version"],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        return None
-    match = _NODE_VERSION_RE.match(proc.stdout.strip())
-    if not match:
-        return None
-    return node, (int(match.group(1)), int(match.group(2)), int(match.group(3)))
-
-
 def _run_native_smoke(compiler_root: Path, work_dir: Path) -> CheckResult:
     rattle_bin = compiler_root / "build" / "rattle"
     src_path = work_dir / "smoke.rt"
@@ -171,19 +150,11 @@ def _run_wasm_smoke(
     *,
     require_wasm_smoke: bool,
 ) -> CheckResult:
-    detected = _detect_node_version()
-    if detected is None:
+    try:
+        node_bin, _ = detect_node_version()
+    except RuntimeError as exc:
         status = "failed" if require_wasm_smoke else "skipped"
-        return CheckResult("smoke:wasm", status, "node executable not found on PATH")
-    node_bin, version = detected
-    if version < (22, 6, 0):
-        status = "failed" if require_wasm_smoke else "skipped"
-        ver_str = ".".join(str(part) for part in version)
-        return CheckResult(
-            "smoke:wasm",
-            status,
-            f"node {ver_str} is below required 22.6.0",
-        )
+        return CheckResult("smoke:wasm", status, str(exc))
 
     src_path = work_dir / "smoke_wasm.rt"
     src_path.write_text(_SMOKE_RATTLE_SRC, encoding="utf-8")

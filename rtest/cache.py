@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import errno
-import fcntl
 import hashlib
 import os
 import re
@@ -17,13 +15,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from toolchain.common import compute_stdlib_fingerprint, file_lock, hash_file_into
+
 from .models import RTestError
 from .toolchain_env import ALL_LIBRARY_CRATES, STDLIB_DAG, ToolchainEnv
 
 CacheTier = Literal["interface", "native", "native-o3", "interpret", "wasm"]
 
-_HASH_CHUNK_BYTES = 1 << 20
-_SOURCE_SUFFIXES = (".rt", ".rs")
 _CACHE_ENTRY_MARKER = ".rtest-stdlib-cache"
 _CACHE_ENTRY_MARKER_CONTENT = b"rtest-stdlib-v2\n"
 _CACHE_KEY_RE = re.compile(r"^[0-9a-f]{32}$")
@@ -52,99 +50,21 @@ class StdlibArtifacts:
         return [self.mirs[name] for name, _ in STDLIB_DAG if name in self.mirs]
 
 
-@contextmanager
-def _file_lock(
-    lock_path: Path,
-    *,
-    shared: bool = False,
-    distinct_from: tuple[int, int] | None = None,
-) -> Generator[tuple[int, int], None, None]:
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o644)
-    mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
-    locked = False
-    try:
-        st = os.fstat(fd)
-        lock_id = (st.st_dev, st.st_ino)
-        if distinct_from is not None and lock_id == distinct_from:
-            raise RTestError(f"Refusing to nest lock on aliased lock file: {lock_path}")
-        fcntl.flock(fd, mode)
-        locked = True
-        yield lock_id
-    finally:
-        try:
-            if locked:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
-
-
-def _hash_file_into(digest: hashlib._Hash, path: Path) -> None:
-    with path.open("rb") as handle:
-        while chunk := handle.read(_HASH_CHUNK_BYTES):
-            digest.update(chunk)
-
-
-def _collect_source_files(src_dir: Path) -> list[Path]:
-    files: list[Path] = []
-    if not src_dir.is_dir():
-        return files
-    root_stat = os.stat(src_dir)
-    ancestors: set[tuple[int, int]] = {(root_stat.st_dev, root_stat.st_ino)}
-
-    def _walk(directory: Path) -> None:
-        with os.scandir(directory) as entries:
-            sorted_entries = sorted(entries, key=lambda entry: entry.name)
-        for entry in sorted_entries:
-            entry_path = Path(entry.path)
-            try:
-                st = entry.stat(follow_symlinks=True)
-            except OSError as exc:
-                if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
-                    continue
-                raise
-            if stat.S_ISDIR(st.st_mode):
-                dir_id = (st.st_dev, st.st_ino)
-                if dir_id in ancestors:
-                    continue
-                ancestors.add(dir_id)
-                try:
-                    _walk(entry_path)
-                finally:
-                    ancestors.remove(dir_id)
-            elif stat.S_ISREG(st.st_mode) and entry_path.suffix in _SOURCE_SUFFIXES:
-                files.append(entry_path)
-
-    _walk(src_dir)
-    files.sort(key=lambda p: p.relative_to(src_dir).as_posix())
-    return files
-
-
 def compute_stdlib_cache_key(rattle_home: Path, rattle_bin: Path) -> str:
     """Compute a content hash of the compiler binary and all standard library sources."""
-    digest = hashlib.sha256()
-    digest.update(b"rtest-stdlib-v2\0")
-    _hash_file_into(digest, rattle_bin)
-    digest.update(b"\0")
-    for crate_name, _ in STDLIB_DAG:
-        src_dir = rattle_home / "library" / crate_name / "src"
-        files = _collect_source_files(src_dir)
-        digest.update(crate_name.encode("utf-8"))
-        digest.update(b"\0")
-        for src_file in files:
-            rel = src_file.relative_to(src_dir).as_posix().encode("utf-8")
-            digest.update(rel)
-            digest.update(b"\0")
-            _hash_file_into(digest, src_file)
-            digest.update(b"\0")
-    return digest.hexdigest()[:32]
+    return compute_stdlib_fingerprint(
+        rattle_bin,
+        rattle_home / "library",
+        namespace="rtest-stdlib-v2",
+        length=32,
+    )
 
 
 def _compute_runtime_hash(stdlib_key: str, runtime_rt: Path) -> str:
     digest = hashlib.sha256()
     digest.update(stdlib_key.encode("utf-8"))
     digest.update(b"\0")
-    _hash_file_into(digest, runtime_rt)
+    hash_file_into(digest, runtime_rt)
     return digest.hexdigest()[:16]
 
 
@@ -504,7 +424,7 @@ def ensure_stdlib_artifacts(
     cache_lock = env.build_cache_dir / "locks" / "stdlib.lock"
     build_lock = env.build_cache_dir / "locks" / "stdlib-build.lock"
 
-    with _file_lock(cache_lock, shared=True) as cache_lock_id:
+    with file_lock(cache_lock, shared=True, error_type=RTestError) as cache_lock_id:
         key = compute_stdlib_cache_key(env.rattle_home, env.rattle_bin)
         cache_root = stdlib_dir / key
         _ensure_not_symlink_dir(stdlib_dir, verb="use", label="cache directory")
@@ -513,7 +433,12 @@ def ensure_stdlib_artifacts(
             cache_root, key, tier, runtime_rt=runtime_rt
         )
         if artifacts is None:
-            with _file_lock(build_lock, shared=False, distinct_from=cache_lock_id):
+            with file_lock(
+                build_lock,
+                shared=False,
+                distinct_from=(cache_lock_id,),
+                error_type=RTestError,
+            ):
                 key = compute_stdlib_cache_key(env.rattle_home, env.rattle_bin)
                 cache_root = stdlib_dir / key
                 _ensure_not_symlink_dir(stdlib_dir, verb="use", label="cache directory")
@@ -551,7 +476,7 @@ def clean_build_cache(cache_dir: Path) -> bool:
         if not has_cache_entry:
             return False
 
-    with _file_lock(cache_lock, shared=False):
+    with file_lock(cache_lock, shared=False, error_type=RTestError):
         _ensure_not_symlink_dir(stdlib_dir, verb="clean", label="cache directory")
         if not stdlib_dir.exists():
             return False

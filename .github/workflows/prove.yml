@@ -6,6 +6,7 @@ on:
       - .github/workflows/prove.yml
       - bin/rattle-prove
       - prove/**
+      - toolchain/**
   push:
     branches:
       - main
@@ -13,6 +14,7 @@ on:
       - .github/workflows/prove.yml
       - bin/rattle-prove
       - prove/**
+      - toolchain/**
 
 permissions:
   contents: read

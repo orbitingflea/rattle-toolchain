@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import http.server
+import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -175,3 +176,40 @@ def test_relative_cache_dir_resolves_absolute_and_recovers_missing_entrypoint(
     )
     assert (repaired.root_dir / "build" / "rattle").is_file()
     assert repaired.root_dir == fetched["compiler"].root_dir
+
+
+def test_cache_lock_rejects_fifo_and_handles_readonly_lock(
+    tmp_path: Path, packaged_release: tuple[Path, Manifest, PackageResult]
+) -> None:
+    dist_dir, manifest, _ = packaged_release
+    release = manifest.get_release()
+    asset = release.assets["compiler"]
+    cache_dir = tmp_path / "fifo-cache"
+    lock_path = (
+        cache_dir
+        / "locks"
+        / f"unpack-{release.tag}-compiler-{asset.sha256[:16]}.lock"
+    )
+    lock_path.parent.mkdir(parents=True)
+    os.mkfifo(lock_path)
+
+    with pytest.raises(CacheError, match="not a regular file"):
+        ensure_component(
+            manifest,
+            release,
+            "compiler",
+            cache_dir=cache_dir,
+            source_dir=dist_dir,
+        )
+
+    lock_path.unlink()
+    lock_path.write_bytes(b"")
+    lock_path.chmod(0o444)
+    comp = ensure_component(
+        manifest,
+        release,
+        "compiler",
+        cache_dir=cache_dir,
+        source_dir=dist_dir,
+    )
+    assert (comp.root_dir / "build" / "rattle").is_file()

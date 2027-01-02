@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import os
 import tarfile
 from pathlib import Path
 
@@ -224,3 +225,31 @@ def test_materialize_call_table_rejects_doubled_separator(
         materialize_call_table(
             synthetic_env.rattle_src, synthetic_env.cache_dir / "ct-sep"
         )
+
+
+def test_prove_stdlib_fingerprint_follows_symlinked_subdirs_and_hardened_lock(
+    synthetic_env: SyntheticProveFixture, tmp_path: Path
+) -> None:
+    from prove.env import _stdlib_fingerprint
+
+    ext_mod = tmp_path / "prove_ext_mod"
+    ext_mod.mkdir()
+    ext_rt = ext_mod / "extra.rt"
+    ext_rt.write_text("fn v1() {}\n", encoding="utf-8")
+    core_src = synthetic_env.rattle_home / "library" / "core" / "src"
+    (core_src / "linked_mod").symlink_to(ext_mod, target_is_directory=True)
+    (core_src / "self_cycle").symlink_to(core_src, target_is_directory=True)
+
+    rattle_bin = synthetic_env.rattle_home / "build" / "rattle"
+    fp1 = _stdlib_fingerprint(rattle_bin, synthetic_env.rattle_home)
+    ext_rt.write_text("fn v2() {}\n", encoding="utf-8")
+    fp2 = _stdlib_fingerprint(rattle_bin, synthetic_env.rattle_home)
+    assert fp2 != fp1
+
+    fifo_cache = tmp_path / "fifo-cache"
+    store = CheckedStore(synthetic_env.checked_dir, fifo_cache)
+    locks_dir = store.store_dir / "locks"
+    locks_dir.mkdir(parents=True)
+    os.mkfifo(locks_dir / "index.lock")
+    with pytest.raises(ProveError, match="not a regular file"):
+        store.stdlib_contracts("core")

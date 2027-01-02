@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from toolchain.archive import sha256_file
+from toolchain.common import file_lock
 
 from .crate import transitive_deps_of, transitive_stdlib_for_graph
 from .diagnostics import (
@@ -33,7 +34,6 @@ from .models import (
     ProveError,
     ProveResult,
     StepTiming,
-    exclusive_lock,
     expand_stdlib_deps,
 )
 
@@ -394,7 +394,7 @@ def run_trial(
     lock_path = env.cache_root / "locks" / f"trial-{target.name}-{crate_key}.lock"
 
     with (
-        exclusive_lock(lock_path),
+        file_lock(lock_path, error_type=ProveError),
         tempfile.TemporaryDirectory(prefix="rattle-prove-deps-") as tmp,
     ):
         dep_work = Path(tmp)

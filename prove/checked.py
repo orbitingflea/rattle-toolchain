@@ -12,12 +12,13 @@ import tarfile
 from collections.abc import Sequence
 from pathlib import Path
 
+from toolchain.common import file_lock
+
 from .models import (
     STDLIB_ORDER,
     CheckedArchiveEntry,
     CheckedInspection,
     ProveError,
-    exclusive_lock,
 )
 
 _TAR_NAME_RE = re.compile(r"^([0-9a-f]{64})\.tar$")
@@ -253,7 +254,7 @@ class CheckedStore:
     def _load_index(self) -> dict[str, str]:
         if self._index is not None:
             return self._index
-        with exclusive_lock(self._locks_dir / "index.lock"):
+        with file_lock(self._locks_dir / "index.lock", error_type=ProveError):
             if self._index_path.is_file():
                 try:
                     raw = json.loads(self._index_path.read_text(encoding="utf-8"))
@@ -317,7 +318,10 @@ class CheckedStore:
         marker = slot_dir / ".complete"
         artifact_path = slot_dir / artifact_key
 
-        with exclusive_lock(self._locks_dir / f"extract-{expected_key[:16]}.lock"):
+        with file_lock(
+            self._locks_dir / f"extract-{expected_key[:16]}.lock",
+            error_type=ProveError,
+        ):
             if (
                 marker.is_file()
                 and marker.read_text(encoding="utf-8").strip() == expected_key
