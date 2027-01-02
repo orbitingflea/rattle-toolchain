@@ -426,8 +426,9 @@ def _cmd_diff(
             "`rattle interpret` does not accept program arguments; "
             "use --backends native,wasm when passing program arguments"
         )
+    wasm_env: tuple[Path, Path, str] | None = None
     if "wasm" in backends:
-        validate_wasm_request(paths, graph, opts)
+        wasm_env = validate_wasm_request(paths, graph, opts)
 
     results: list[RunResult] = []
     for backend in backends:
@@ -484,6 +485,7 @@ def _cmd_diff(
                     options=opts,
                     compile_timeout=args.compile_timeout,
                     run_timeout=args.timeout,
+                    wasm_env=wasm_env,
                 )
             )
 

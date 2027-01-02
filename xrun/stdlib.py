@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import os
 import shutil
+import stat
 import subprocess
 import tempfile
-from collections.abc import Iterator
+import threading
+import time
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,11 +18,13 @@ from typing import Literal
 
 from xrun.env import ToolchainError, ToolchainPaths
 from xrun.graph import STDLIB_CRATES, STDLIB_DEPS
+from xrun.locks import file_lock, remaining_timeout
 
 StdlibProfile = Literal["dev", "o3"]
 CACHE_SCHEMA_VERSION = "v1"
 CACHE_MARKER_NAME = ".rattle-xrun-cache"
 CACHE_MARKER_CONTENT = "rattle-xrun-stdlib-cache-v1\n"
+CACHE_MARKER_BYTES = CACHE_MARKER_CONTENT.encode("utf-8")
 LIBRARY_CRATES_ARG = ",".join(STDLIB_CRATES)
 
 
@@ -69,18 +73,6 @@ def compute_stdlib_cache_key(
     return hasher.hexdigest()[:24]
 
 
-@contextmanager
-def file_lock(lock_path: Path) -> Iterator[None]:
-    """Acquire an exclusive advisory lock on lock_path."""
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("a+b") as handle:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-
-
 def _run_rattle(
     paths: ToolchainPaths,
     args: list[str],
@@ -118,7 +110,8 @@ def _ensure_interfaces(
     root: Path,
     *,
     max_type_depth: int | None,
-    timeout: float,
+    deadline: float,
+    total_timeout: float,
 ) -> tuple[dict[str, Path], dict[str, Path]]:
     interfaces = {crate: root / f"{crate}.rti" for crate in STDLIB_CRATES}
     codegen_interfaces = {crate: root / f"{crate}.rtc" for crate in STDLIB_CRATES}
@@ -153,7 +146,12 @@ def _ensure_interfaces(
                     ]
                 )
             cmd.append(str(paths.library_dir / crate / "src" / "lib.rt"))
-            _run_rattle(paths, cmd, step_label=f"interface({crate})", timeout=timeout)
+            step_timeout = remaining_timeout(
+                deadline, total_timeout, [str(paths.rattle_bin), *cmd]
+            )
+            _run_rattle(
+                paths, cmd, step_label=f"interface({crate})", timeout=step_timeout
+            )
 
         for crate in STDLIB_CRATES:
             os.replace(stage / f"{crate}.rti", interfaces[crate])
@@ -173,7 +171,8 @@ def _ensure_bodies_and_objects(
     *,
     profile: StdlibProfile,
     max_type_depth: int | None,
-    timeout: float,
+    deadline: float,
+    total_timeout: float,
 ) -> tuple[dict[str, Path], dict[str, Path]]:
     bodies = {crate: root / f"{crate}.rtb" for crate in STDLIB_CRATES}
     exports = {crate: root / f"{crate}.rtg" for crate in STDLIB_CRATES}
@@ -204,7 +203,12 @@ def _ensure_bodies_and_objects(
                         ]
                     )
                 cmd.append(str(paths.library_dir / crate / "src" / "lib.rt"))
-                _run_rattle(paths, cmd, step_label=f"bodies({crate})", timeout=timeout)
+                step_timeout = remaining_timeout(
+                    deadline, total_timeout, [str(paths.rattle_bin), *cmd]
+                )
+                _run_rattle(
+                    paths, cmd, step_label=f"bodies({crate})", timeout=step_timeout
+                )
 
             for crate in STDLIB_CRATES:
                 os.replace(stage / f"{crate}.rtb", bodies[crate])
@@ -234,8 +238,14 @@ def _ensure_bodies_and_objects(
                 cmd.append(str(bodies[crate]))
                 for dep in STDLIB_DEPS[crate]:
                     cmd.append(str(exports[dep]))
+                step_timeout = remaining_timeout(
+                    deadline, total_timeout, [str(paths.rattle_bin), *cmd]
+                )
                 _run_rattle(
-                    paths, cmd, step_label=f"object({crate},{profile})", timeout=timeout
+                    paths,
+                    cmd,
+                    step_label=f"object({crate},{profile})",
+                    timeout=step_timeout,
                 )
 
             for crate in STDLIB_CRATES:
@@ -254,7 +264,8 @@ def _ensure_mirs(
     codegen_interfaces: dict[str, Path],
     *,
     max_type_depth: int | None,
-    timeout: float,
+    deadline: float,
+    total_timeout: float,
 ) -> dict[str, Path]:
     mirs = {crate: root / f"{crate}.mir" for crate in STDLIB_CRATES}
     marker = root / ".mir.done"
@@ -284,7 +295,10 @@ def _ensure_mirs(
                     ]
                 )
             cmd.append(str(paths.library_dir / crate / "src" / "lib.rt"))
-            _run_rattle(paths, cmd, step_label=f"mir({crate})", timeout=timeout)
+            step_timeout = remaining_timeout(
+                deadline, total_timeout, [str(paths.rattle_bin), *cmd]
+            )
+            _run_rattle(paths, cmd, step_label=f"mir({crate})", timeout=step_timeout)
 
         for crate in STDLIB_CRATES:
             os.replace(stage / f"{crate}.mir", mirs[crate])
@@ -295,64 +309,89 @@ def _ensure_mirs(
     return mirs
 
 
-def _ensure_cache_root(stdlib_root: Path) -> None:
-    if stdlib_root.exists():
-        if not stdlib_root.is_dir():
-            raise ToolchainError(f"Cache path {stdlib_root} is not a directory")
-        marker = stdlib_root / CACHE_MARKER_NAME
-        if not marker.is_file() and any(stdlib_root.iterdir()):
-            raise ToolchainError(
-                f"Refusing to use non-empty directory {stdlib_root} without "
-                f"{CACHE_MARKER_NAME} marker"
-            )
-    stdlib_root.mkdir(parents=True, exist_ok=True)
+def _has_valid_cache_marker(stdlib_root: Path) -> bool:
     marker = stdlib_root / CACHE_MARKER_NAME
-    if not marker.exists():
-        marker.write_text(CACHE_MARKER_CONTENT, encoding="utf-8")
+    try:
+        st = os.lstat(marker)
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode) or st.st_size != len(CACHE_MARKER_BYTES):
+        return False
+    try:
+        return marker.read_bytes() == CACHE_MARKER_BYTES
+    except OSError:
+        return False
 
 
-def ensure_stdlib(
-    paths: ToolchainPaths,
-    *,
-    need_objects: bool = False,
-    need_mir: bool = False,
-    profile: StdlibProfile = "dev",
-    max_type_depth: int | None = None,
-    timeout: float = 120.0,
-) -> StdlibArtifacts:
-    """Materialize requested stdlib artifacts in the content-addressed cache."""
-    cache_key = compute_stdlib_cache_key(paths, max_type_depth=max_type_depth)
-    stdlib_root = paths.cache_dir / "stdlib"
-    root = stdlib_root / cache_key
-    lock_path = paths.cache_dir / "locks" / f"stdlib-{cache_key}.lock"
-
-    with file_lock(lock_path):
-        _ensure_cache_root(stdlib_root)
-        interfaces, codegen_interfaces = _ensure_interfaces(
-            paths, root, max_type_depth=max_type_depth, timeout=timeout
+def _validate_cache_root(stdlib_root: Path) -> None:
+    try:
+        st = os.lstat(stdlib_root)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        raise ToolchainError(
+            f"Refusing to use symbolic link cache directory: {stdlib_root}"
         )
-        exports: dict[str, Path] = {}
-        objects: dict[str, Path] = {}
-        mirs: dict[str, Path] = {}
-        if need_objects:
-            exports, objects = _ensure_bodies_and_objects(
-                paths,
-                root,
-                interfaces,
-                codegen_interfaces,
-                profile=profile,
-                max_type_depth=max_type_depth,
-                timeout=timeout,
-            )
-        if need_mir:
-            mirs = _ensure_mirs(
-                paths,
-                root,
-                interfaces,
-                codegen_interfaces,
-                max_type_depth=max_type_depth,
-                timeout=timeout,
-            )
+    if not stat.S_ISDIR(st.st_mode):
+        raise ToolchainError(f"Cache path {stdlib_root} is not a directory")
+    if not _has_valid_cache_marker(stdlib_root) and any(stdlib_root.iterdir()):
+        raise ToolchainError(
+            f"Refusing to use non-empty directory {stdlib_root} without "
+            f"{CACHE_MARKER_NAME} marker"
+        )
+
+
+def _ensure_cache_root(stdlib_root: Path) -> None:
+    _validate_cache_root(stdlib_root)
+    stdlib_root.mkdir(parents=True, exist_ok=True)
+    if not _has_valid_cache_marker(stdlib_root):
+        marker = stdlib_root / CACHE_MARKER_NAME
+        tmp_path = stdlib_root / f".tmp-marker-{os.getpid()}-{threading.get_ident()}"
+        try:
+            tmp_path.write_bytes(CACHE_MARKER_BYTES)
+            os.replace(tmp_path, marker)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+
+def _try_load_stdlib(
+    stdlib_root: Path,
+    root: Path,
+    cache_key: str,
+    *,
+    need_objects: bool,
+    need_mir: bool,
+    profile: StdlibProfile,
+) -> StdlibArtifacts | None:
+    if stdlib_root.is_symlink() or not _has_valid_cache_marker(stdlib_root):
+        return None
+    interfaces = {crate: root / f"{crate}.rti" for crate in STDLIB_CRATES}
+    codegen_interfaces = {crate: root / f"{crate}.rtc" for crate in STDLIB_CRATES}
+    if not _tier_complete(
+        root / ".interfaces.done", [*interfaces.values(), *codegen_interfaces.values()]
+    ):
+        return None
+
+    exports: dict[str, Path] = {}
+    objects: dict[str, Path] = {}
+    if need_objects:
+        bodies = {crate: root / f"{crate}.rtb" for crate in STDLIB_CRATES}
+        exports = {crate: root / f"{crate}.rtg" for crate in STDLIB_CRATES}
+        if not _tier_complete(
+            root / ".bodies.done", [*bodies.values(), *exports.values()]
+        ):
+            return None
+        obj_dir = root / f"objects-{profile}"
+        objects = {crate: obj_dir / f"{crate}.o" for crate in STDLIB_CRATES}
+        if not _tier_complete(obj_dir / ".objects.done", list(objects.values())):
+            return None
+
+    mirs: dict[str, Path] = {}
+    if need_mir:
+        mirs = {crate: root / f"{crate}.mir" for crate in STDLIB_CRATES}
+        if not _tier_complete(root / ".mir.done", list(mirs.values())):
+            return None
 
     return StdlibArtifacts(
         cache_key=cache_key,
@@ -366,19 +405,170 @@ def ensure_stdlib(
     )
 
 
-def clean_cache(paths_or_cache_dir: ToolchainPaths | Path) -> Path:
-    """Delete cached stdlib artifacts under <cache_dir>/stdlib."""
+@contextmanager
+def use_stdlib(
+    paths: ToolchainPaths,
+    *,
+    need_objects: bool = False,
+    need_mir: bool = False,
+    profile: StdlibProfile = "dev",
+    max_type_depth: int | None = None,
+    timeout: float = 120.0,
+) -> Generator[StdlibArtifacts]:
+    """Materialize stdlib artifacts and hold a shared cache lock while in use."""
+    deadline = time.monotonic() + timeout
+    cache_key = compute_stdlib_cache_key(paths, max_type_depth=max_type_depth)
+    stdlib_root = paths.cache_dir / "stdlib"
+    root = stdlib_root / cache_key
+    locks_dir = paths.cache_dir / "locks"
+    cache_lock = locks_dir / "stdlib.lock"
+    build_lock = locks_dir / f"stdlib-{cache_key}.lock"
+    init_lock = locks_dir / "stdlib-init.lock"
+
+    if not cache_lock.exists():
+        try:
+            _validate_cache_root(stdlib_root)
+        except ToolchainError:
+            if not cache_lock.exists():
+                raise
+
+    cache_wait = remaining_timeout(deadline, timeout, ["flock", str(cache_lock)])
+    with file_lock(cache_lock, shared=True, timeout=cache_wait) as cache_lock_id:
+        artifacts = _try_load_stdlib(
+            stdlib_root,
+            root,
+            cache_key,
+            need_objects=need_objects,
+            need_mir=need_mir,
+            profile=profile,
+        )
+        if artifacts is None:
+            build_wait = remaining_timeout(
+                deadline, timeout, ["flock", str(build_lock)]
+            )
+            with file_lock(
+                build_lock,
+                shared=False,
+                timeout=build_wait,
+                distinct_from=(cache_lock_id,),
+            ) as build_lock_id:
+                artifacts = _try_load_stdlib(
+                    stdlib_root,
+                    root,
+                    cache_key,
+                    need_objects=need_objects,
+                    need_mir=need_mir,
+                    profile=profile,
+                )
+                if artifacts is None:
+                    if stdlib_root.is_symlink() or not _has_valid_cache_marker(
+                        stdlib_root
+                    ):
+                        init_wait = remaining_timeout(
+                            deadline, timeout, ["flock", str(init_lock)]
+                        )
+                        with file_lock(
+                            init_lock,
+                            shared=False,
+                            timeout=init_wait,
+                            distinct_from=(cache_lock_id, build_lock_id),
+                        ):
+                            _ensure_cache_root(stdlib_root)
+                    interfaces, codegen_interfaces = _ensure_interfaces(
+                        paths,
+                        root,
+                        max_type_depth=max_type_depth,
+                        deadline=deadline,
+                        total_timeout=timeout,
+                    )
+                    exports: dict[str, Path] = {}
+                    objects: dict[str, Path] = {}
+                    mirs: dict[str, Path] = {}
+                    if need_objects:
+                        exports, objects = _ensure_bodies_and_objects(
+                            paths,
+                            root,
+                            interfaces,
+                            codegen_interfaces,
+                            profile=profile,
+                            max_type_depth=max_type_depth,
+                            deadline=deadline,
+                            total_timeout=timeout,
+                        )
+                    if need_mir:
+                        mirs = _ensure_mirs(
+                            paths,
+                            root,
+                            interfaces,
+                            codegen_interfaces,
+                            max_type_depth=max_type_depth,
+                            deadline=deadline,
+                            total_timeout=timeout,
+                        )
+                    artifacts = StdlibArtifacts(
+                        cache_key=cache_key,
+                        root=root,
+                        profile=profile,
+                        interfaces=interfaces,
+                        codegen_interfaces=codegen_interfaces,
+                        exports=exports,
+                        objects=objects,
+                        mirs=mirs,
+                    )
+        yield artifacts
+
+
+def ensure_stdlib(
+    paths: ToolchainPaths,
+    *,
+    need_objects: bool = False,
+    need_mir: bool = False,
+    profile: StdlibProfile = "dev",
+    max_type_depth: int | None = None,
+    timeout: float = 120.0,
+) -> StdlibArtifacts:
+    """Materialize requested stdlib artifacts in the content-addressed cache."""
+    with use_stdlib(
+        paths,
+        need_objects=need_objects,
+        need_mir=need_mir,
+        profile=profile,
+        max_type_depth=max_type_depth,
+        timeout=timeout,
+    ) as artifacts:
+        return artifacts
+
+
+def clean_cache(
+    paths_or_cache_dir: ToolchainPaths | Path,
+    *,
+    timeout: float | None = None,
+) -> Path:
+    """Delete cached stdlib artifacts under <cache_dir>/stdlib after active users finish."""
     cache_dir = (
         paths_or_cache_dir.cache_dir
         if isinstance(paths_or_cache_dir, ToolchainPaths)
         else paths_or_cache_dir.expanduser().resolve()
     )
     stdlib_dir = cache_dir / "stdlib"
-    if not stdlib_dir.exists():
+    cache_lock = cache_dir / "locks" / "stdlib.lock"
+
+    if not cache_lock.exists():
+        if not stdlib_dir.exists() and not stdlib_dir.is_symlink():
+            return stdlib_dir
+        if (
+            stdlib_dir.is_symlink() or not _has_valid_cache_marker(stdlib_dir)
+        ) and not cache_lock.exists():
+            raise ToolchainError(
+                f"Refusing to clean {stdlib_dir}: missing {CACHE_MARKER_NAME} marker"
+            )
+
+    with file_lock(cache_lock, shared=False, timeout=timeout):
+        if not stdlib_dir.exists() and not stdlib_dir.is_symlink():
+            return stdlib_dir
+        if stdlib_dir.is_symlink() or not _has_valid_cache_marker(stdlib_dir):
+            raise ToolchainError(
+                f"Refusing to clean {stdlib_dir}: missing {CACHE_MARKER_NAME} marker"
+            )
+        shutil.rmtree(stdlib_dir)
         return stdlib_dir
-    if not (stdlib_dir / CACHE_MARKER_NAME).is_file():
-        raise ToolchainError(
-            f"Refusing to clean {stdlib_dir}: missing {CACHE_MARKER_NAME} marker"
-        )
-    shutil.rmtree(stdlib_dir)
-    return stdlib_dir

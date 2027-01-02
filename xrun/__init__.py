@@ -28,7 +28,7 @@ from xrun.native import (
     run_interpret,
     run_native,
 )
-from xrun.stdlib import StdlibArtifacts, StdlibProfile, ensure_stdlib
+from xrun.stdlib import StdlibArtifacts, StdlibProfile, ensure_stdlib, use_stdlib
 from xrun.wasm import build_wasm, run_wasm
 
 __all__ = [
@@ -63,4 +63,5 @@ __all__ = [
     "run_interpret",
     "run_native",
     "run_wasm",
+    "use_stdlib",
 ]
