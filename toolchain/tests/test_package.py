@@ -186,3 +186,17 @@ def test_package_rejects_mutual_symlink_cycle_and_allows_diamond_dag(
             out_dir=tmp_path / "dist-cycle",
             zstd_level=1,
         )
+
+    (dir_a / "to_b").unlink()
+    (dir_b / "to_a").unlink()
+    os.symlink("nonexistent", wasm_dir / "node_modules" / "broken_bin")
+    os.symlink("..", wasm_dir / "src" / "up")
+    with pytest.raises(PackageError, match=r"Symlink cycle detected.*src/up$"):
+        package_release(
+            rattle_dir=rattle_dir,
+            wasm_dir=wasm_dir,
+            rattle_commit=RATTLE_COMMIT,
+            wasm_commit=WASM_COMMIT,
+            out_dir=tmp_path / "dist-up-cycle",
+            zstd_level=1,
+        )

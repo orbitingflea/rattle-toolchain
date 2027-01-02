@@ -83,7 +83,14 @@ def _collect_dereferenced_entries(
         raise PackageError(
             f"Directory symlink escapes source tree: {base_dir} -> {base_resolved}"
         )
-    ancestors: set[tuple[int, int]] = {(root_stat.st_dev, root_stat.st_ino)}
+    ancestors: set[tuple[int, int]] = set()
+    cur_ancestor = base_resolved
+    while True:
+        anc_stat = os.stat(cur_ancestor)
+        ancestors.add((anc_stat.st_dev, anc_stat.st_ino))
+        if cur_ancestor == boundary_resolved or cur_ancestor.parent == cur_ancestor:
+            break
+        cur_ancestor = cur_ancestor.parent
 
     def _walk(cur_path: Path) -> None:
         try:
