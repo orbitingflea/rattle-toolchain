@@ -8,6 +8,7 @@ import subprocess
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import TextIO
 
 from xrun.diff import (
     compare_results,
@@ -329,6 +330,20 @@ def _cmd_build(paths: ToolchainPaths, args: argparse.Namespace) -> int:
     return 0
 
 
+def _write_stream(stream: TextIO, text: str, raw: bytes | None) -> None:
+    if raw is not None:
+        if not raw:
+            return
+        buf = getattr(stream, "buffer", None)
+        if buf is not None:
+            stream.flush()
+            buf.write(raw)
+            buf.flush()
+            return
+    if text:
+        stream.write(text)
+
+
 def _cmd_run(
     paths: ToolchainPaths, args: argparse.Namespace, program_args: tuple[str, ...]
 ) -> int:
@@ -379,12 +394,15 @@ def _cmd_run(
             file=sys.stderr,
         )
     else:
-        if res.stdout:
-            sys.stdout.write(res.stdout)
-        if res.stderr:
-            sys.stderr.write(res.stderr)
+        _write_stream(sys.stdout, res.stdout, res.raw_stdout)
+        _write_stream(sys.stderr, res.stderr, res.raw_stderr)
         if res.kind in ("fault", "deadlock", "timeout", "error"):
-            prefix = "\n" if res.stderr and not res.stderr.endswith("\n") else ""
+            stderr_bytes = (
+                res.raw_stderr
+                if res.raw_stderr is not None
+                else res.stderr.encode("utf-8")
+            )
+            prefix = "\n" if stderr_bytes and not stderr_bytes.endswith(b"\n") else ""
             print(
                 f"{prefix}rattle-xrun [{res.backend}] {res.kind}: {res.detail}",
                 file=sys.stderr,

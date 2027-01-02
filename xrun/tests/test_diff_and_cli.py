@@ -142,6 +142,29 @@ def test_cli_rejects_args_with_interpret_and_handles_run_and_cache(
     assert "ygg-rattle-wasm is not configured" in capsys.readouterr().err
 
 
+def test_cli_run_preserves_raw_binary_output(
+    fake_toolchain, tmp_path: Path, capsysbinary: pytest.CaptureFixture[bytes]
+) -> None:
+    prog = tmp_path / "raw.rt"
+    prog.write_text("//@stdout-hex=fffe0d0a\n//@stderr-hex=8081\n", encoding="utf-8")
+    rc = main(
+        [
+            "--rattle-home",
+            str(fake_toolchain.rattle_home),
+            "--cache-dir",
+            str(fake_toolchain.cache_dir),
+            "run",
+            "--backend",
+            "native",
+            str(prog),
+        ]
+    )
+    assert rc == 0
+    captured = capsysbinary.readouterr()
+    assert captured.out == b"\xff\xfe\r\n"
+    assert captured.err == b"\x80\x81"
+
+
 def test_compare_results_distinguishes_signals_and_raw_bytes() -> None:
     sig_native = RunResult(
         "native", "signal", 139, "", "", "killed by signal 11", 5.0, 1.0

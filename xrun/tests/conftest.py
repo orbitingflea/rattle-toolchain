@@ -130,6 +130,8 @@ def main():
         is_o3 = entry_obj.get("o3", False)
         stdout_val = directives.get("native-o3-stdout" if is_o3 else "native-stdout", directives.get("stdout", ""))
         stderr_val = directives.get("native-stderr", directives.get("stderr", ""))
+        stdout_hex = directives.get("stdout-hex", "")
+        stderr_hex = directives.get("stderr-hex", "")
         rc_val = int(directives.get("native-exit", directives.get("exit", "0")))
         echo_args = directives.get("echo-args") == "1"
         script = (
@@ -137,8 +139,12 @@ def main():
             "import os, sys\n"
             f"if {echo_args!r}:\n"
             "    sys.stdout.write('|'.join([os.path.basename(sys.argv[0]), *sys.argv[1:]]) + '\\n')\n"
+            f"if {stdout_hex!r}:\n"
+            f"    sys.stdout.buffer.write(bytes.fromhex({stdout_hex!r}))\n"
             f"if {stdout_val!r}:\n"
             f"    sys.stdout.write({stdout_val!r} + '\\n')\n"
+            f"if {stderr_hex!r}:\n"
+            f"    sys.stderr.buffer.write(bytes.fromhex({stderr_hex!r}))\n"
             f"if {stderr_val!r}:\n"
             f"    sys.stderr.write({stderr_val!r} + '\\n')\n"
             f"sys.exit({rc_val})\n"
