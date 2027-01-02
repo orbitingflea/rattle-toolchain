@@ -140,13 +140,11 @@ def resolve_prove_env(
     )
 
 
-def _stdlib_fingerprint(
-    rattle_bin: Path, rattle_home: Path, crates: Sequence[str]
-) -> str:
+def _stdlib_fingerprint(rattle_bin: Path, rattle_home: Path) -> str:
     digest = hashlib.sha256()
     digest.update(sha256_file(rattle_bin).encode("ascii"))
     digest.update(b"\n")
-    for crate in crates:
+    for crate in STDLIB_ORDER:
         src_dir = rattle_home / "library" / crate / "src"
         if not (src_dir / "lib.rt").is_file():
             raise ProveError(f"Missing stdlib crate source: {src_dir / 'lib.rt'}")
@@ -161,7 +159,7 @@ def ensure_stdlib_interfaces(
 ) -> dict[str, tuple[Path, Path]]:
     """Build and cache `.rti` and `.rtc` interfaces for the requested stdlib closure."""
     closure = expand_stdlib_deps(tuple(stdlib_crates))
-    fingerprint = _stdlib_fingerprint(env.rattle_bin, env.rattle_home, closure)
+    fingerprint = _stdlib_fingerprint(env.rattle_bin, env.rattle_home)
     iface_root = env.cache_root / "stdlib-ifaces" / fingerprint
     lock_path = env.cache_root / "locks" / f"stdlib-ifaces-{fingerprint}.lock"
 
