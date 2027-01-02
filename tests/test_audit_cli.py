@@ -160,8 +160,10 @@ def test_scans_rs_modules_bzl_macros_and_rejects_unsupported_explicit_file(
     tmp_path: Path, capsys
 ) -> None:
     (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "lib.rt").write_text("pub mod sys;\n", encoding="utf-8")
     (tmp_path / "src" / "sys.rs").write_text(
-        'unsafe extern "C" {\n    pub safe fn system(x: i32) -> i32;\n}\n',
+        'unsafe extern "C" {\n    pub safe fn system(x: i32) -> i32;\n}\n'
+        "pub fn plain_helper(x: u64) -> u64 { x }\n",
         encoding="utf-8",
     )
     (tmp_path / "defs.bzl").write_text(
@@ -170,17 +172,69 @@ def test_scans_rs_modules_bzl_macros_and_rejects_unsupported_explicit_file(
     )
     (tmp_path / "README.md").write_text("# readme\n", encoding="utf-8")
 
-    exit_ws = main(["--json", str(tmp_path)])
+    exit_ws = main(["--check-contracts", "--json", str(tmp_path)])
     payload = json.loads(capsys.readouterr().out)
     assert exit_ws == 1
     rules = {(f["rule"], f["path"]) for f in payload["findings"]}
     assert ("rattle.foreign_extern", "src/sys.rs") in rules
     assert ("bazel.proved_false", "defs.bzl") in rules
+    assert ("rattle.uncontracted_pub_fn", "src/sys.rs") not in rules
 
     exit_bad = main([str(tmp_path / "README.md")])
     err = capsys.readouterr().err
     assert exit_bad == 2
     assert "Unsupported file type" in err
+
+
+def test_ordinary_rust_crates_and_non_rattle_rs_files_are_not_scanned(
+    tmp_path: Path, capsys
+) -> None:
+    host = tmp_path / "host"
+    (host / "src").mkdir(parents=True)
+    (host / "BUILD.bazel").write_text(
+        'rust_library(name = "host", srcs = ["src/lib.rs"])\n',
+        encoding="utf-8",
+    )
+    (host / "src" / "lib.rs").write_text(
+        'unsafe extern "C" {\n    fn getpid() -> i32;\n}\npub fn exposed(x: i32) -> i32 { x }\n',
+        encoding="utf-8",
+    )
+
+    zlib = tmp_path / "zlib"
+    (zlib / "src").mkdir(parents=True)
+    (zlib / "benchmark" / "drivers").mkdir(parents=True)
+    (zlib / "BUILD.bazel").write_text(
+        'rattle_library(name = "zlib", srcs = glob(["src/**/*.rt"]))\n',
+        encoding="utf-8",
+    )
+    (zlib / "src" / "lib.rt").write_text(
+        "pub fn ok(x: u64) -> u64 ensures { result == x } { x }\n",
+        encoding="utf-8",
+    )
+    (zlib / "benchmark" / "drivers" / "miniz_oxide.rs").write_text(
+        'unsafe extern "C" {\n    fn malloc(n: usize) -> *mut u8;\n}\n',
+        encoding="utf-8",
+    )
+
+    exit_code = main(["--strict", "--check-contracts", "--json", str(tmp_path)])
+    payload = json.loads(capsys.readouterr().out)
+    assert exit_code == 0
+    assert payload["findings"] == []
+
+    rs_rattle = tmp_path / "rs_rattle"
+    (rs_rattle / "src").mkdir(parents=True)
+    (rs_rattle / "BUILD.bazel").write_text(
+        'rattle_library(name = "rs_rattle", srcs = ["src/lib.rs"])\n',
+        encoding="utf-8",
+    )
+    (rs_rattle / "src" / "lib.rs").write_text(
+        'unsafe extern "C" {\n    safe fn getpid() -> i32;\n}\n',
+        encoding="utf-8",
+    )
+    exit_rs = main(["--json", str(rs_rattle)])
+    rs_payload = json.loads(capsys.readouterr().out)
+    assert exit_rs == 1
+    assert any(f["rule"] == "rattle.foreign_extern" for f in rs_payload["findings"])
 
 
 def test_overlapping_allows_and_literal_question_mark_subject(tmp_path: Path, capsys) -> None:

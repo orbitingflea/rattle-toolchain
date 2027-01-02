@@ -147,10 +147,11 @@ def _collect_files(
     roots: tuple[Path, ...],
     exclude: tuple[str, ...],
     anchor_root: Path | None = None,
-) -> list[tuple[Path, Path]]:
+) -> tuple[list[tuple[Path, Path]], set[Path]]:
     resolved_roots = tuple(raw.resolve() for raw in roots)
     shared_base = _resolve_display_base(resolved_roots, anchor_root)
     collected: list[tuple[Path, Path]] = []
+    explicit_files: set[Path] = set()
     seen: set[Path] = set()
 
     for raw_root, root in zip(roots, resolved_roots, strict=True):
@@ -160,6 +161,7 @@ def _collect_files(
                     f"Unsupported file type `{raw_root}`; expected .rt, .rs, .antt, "
                     "BUILD/BUILD.bazel, .bzl, or .verdict.axioms."
                 )
+            explicit_files.add(root)
             if root not in seen:
                 seen.add(root)
                 collected.append((root, shared_base or root.parent))
@@ -193,7 +195,46 @@ def _collect_files(
                     collected.append((fpath, display_root))
 
     collected.sort(key=lambda pair: _display_path(pair[0], pair[1]))
-    return collected
+    return (collected, explicit_files)
+
+
+def _has_rt_ancestor(fpath: Path, stop_dir: Path, rt_dirs: set[Path]) -> bool:
+    cur = fpath.parent
+    while True:
+        if cur in rt_dirs:
+            return True
+        if cur == stop_dir or cur.parent == cur:
+            return False
+        cur = cur.parent
+
+
+def _is_rattle_rs_file(
+    fpath: Path,
+    base_root: Path,
+    explicit_files: set[Path],
+    bazel_by_pkg: dict[Path, tuple[str, Path, BazelScanResult]],
+    rt_dirs: set[Path],
+) -> bool:
+    if fpath in explicit_files:
+        return True
+    cur = fpath.parent
+    while True:
+        if cur in bazel_by_pkg:
+            res = bazel_by_pkg[cur][2]
+            if fpath in res.rattle_src_files:
+                return True
+            if (
+                res.crates
+                or res.tested_crates
+                or res.rattle_src_files
+                or res.has_dynamic_rattle_srcs
+            ):
+                return res.has_dynamic_rattle_srcs
+            return _has_rt_ancestor(fpath, cur, rt_dirs)
+        if cur == base_root or cur.parent == cur:
+            break
+        cur = cur.parent
+    return _has_rt_ancestor(fpath, base_root, rt_dirs)
 
 
 def _workspace_root_for(pkg_dir: Path, scan_root: Path) -> Path:
@@ -268,28 +309,41 @@ def audit_paths(
 ) -> AuditReport:
     """Audit Rattle, AnTT, Bazel, and verdict axiom files under the given paths."""
     cfg = config or AuditConfig()
-    files = _collect_files(paths, cfg.exclude, anchor_root=anchor_root)
+    files, explicit_files = _collect_files(paths, cfg.exclude, anchor_root=anchor_root)
 
     raw_findings: list[Finding] = []
     bazel_by_pkg: dict[Path, tuple[str, Path, BazelScanResult]] = {}
     tests_by_src_file: dict[Path, tuple[str, int, int]] = {}
     scanned_paths: set[Path] = set()
+    rt_dirs = {fpath.parent for fpath, _ in files if fpath.name.endswith(".rt")}
 
     for fpath, base_root in files:
-        scanned_paths.add(fpath)
-        display = _display_path(fpath, base_root)
         name = fpath.name
         if name in _BUILD_FILENAMES or name.endswith(".bzl"):
+            scanned_paths.add(fpath)
+            display = _display_path(fpath, base_root)
             bazel_res = scan_bazel_file(fpath, display)
             raw_findings.extend(bazel_res.findings)
             if name in _BUILD_FILENAMES:
                 bazel_by_pkg[fpath.parent] = (display, base_root, bazel_res)
-        elif name.endswith(".rt") or name.endswith(".rs"):
+
+    for fpath, base_root in files:
+        name = fpath.name
+        if name in _BUILD_FILENAMES or name.endswith(".bzl"):
+            continue
+        if name.endswith(".rs") and not _is_rattle_rs_file(
+            fpath, base_root, explicit_files, bazel_by_pkg, rt_dirs
+        ):
+            continue
+        scanned_paths.add(fpath)
+        display = _display_path(fpath, base_root)
+        if name.endswith(".rt") or name.endswith(".rs"):
+            is_rt = name.endswith(".rt")
             rt_res = scan_rattle_file(
                 fpath,
                 display,
-                check_contracts=cfg.check_contracts,
-                check_unsafe_blocks=cfg.check_unsafe_blocks,
+                check_contracts=cfg.check_contracts and is_rt,
+                check_unsafe_blocks=cfg.check_unsafe_blocks and is_rt,
             )
             raw_findings.extend(rt_res.findings)
             if rt_res.first_test_loc is not None:
