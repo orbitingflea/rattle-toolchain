@@ -230,6 +230,13 @@ def _run_wasm_smoke(
                 f"ygg-rattle-wasm build exited {proc.returncode}: {stderr}",
             )
 
+    for out_path in (out1, out2):
+        if not out_path.is_file():
+            return CheckResult(
+                "smoke:wasm",
+                "failed",
+                f"ygg-rattle-wasm did not write expected output {out_path.name}",
+            )
     bytes1 = out1.read_bytes()
     bytes2 = out2.read_bytes()
     if not bytes1:
@@ -313,7 +320,6 @@ def verify_release(
     *,
     components: Sequence[str] = COMPONENTS,
     local_dir: Path | None = None,
-    cache_dir: Path | None = None,
     base_url: str | None = None,
     repo_root: Path | None = None,
     check_notices: bool = True,
@@ -372,11 +378,7 @@ def verify_release(
     resolved_archives: dict[str, Path] = {}
     with tempfile.TemporaryDirectory(prefix="rattle-verify-") as tmp:
         tmp_path = Path(tmp)
-        effective_cache = (
-            tmp_path / "remote-cache"
-            if (base_url is not None and local_dir is None)
-            else cache_dir
-        )
+        effective_cache = tmp_path / "remote-cache" if local_dir is None else None
 
         for comp in components:
             asset = release.assets[comp]

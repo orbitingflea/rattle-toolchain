@@ -116,7 +116,7 @@ def test_rejects_corrupt_archive_and_non_tar_checked_proof(tmp_path: Path) -> No
             (_file_info(f"build/checked/{'b' * 64}.tar"), b"not-a-tar" * 100),
         ],
     )
-    with pytest.raises(ArchiveError, match="invalid tar header"):
+    with pytest.raises(ArchiveError, match="invalid or truncated checked proof tar"):
         inspect_archive(bad_checked, "checked", "")
 
 

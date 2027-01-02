@@ -91,6 +91,9 @@ def test_package_preserves_dotfiles_and_blocks_escapes_and_nested_out_dir(
     rattle_dir, wasm_dir = create_synthetic_upstreams(tmp_path)
     (wasm_dir / ".config").write_text("dot\n", encoding="utf-8")
     (wasm_dir / "config").write_text("plain\n", encoding="utf-8")
+    (wasm_dir / ".git" / "HEAD").unlink()
+    (wasm_dir / ".git").rmdir()
+    (wasm_dir / ".git").write_text("gitdir: /work/host/path\n", encoding="utf-8")
 
     with pytest.raises(PackageError, match="must not be inside"):
         package_release(
@@ -115,6 +118,7 @@ def test_package_preserves_dotfiles_and_blocks_escapes_and_nested_out_dir(
         wasm_names = {m.name for m in tf}
     assert f"ygg-rattle-wasm-{WASM_COMMIT[:7]}/.config" in wasm_names
     assert f"ygg-rattle-wasm-{WASM_COMMIT[:7]}/config" in wasm_names
+    assert f"ygg-rattle-wasm-{WASM_COMMIT[:7]}/.git" not in wasm_names
 
     outside = tmp_path / "secret.txt"
     outside.write_text("outside\n", encoding="utf-8")

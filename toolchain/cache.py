@@ -32,7 +32,7 @@ class CachedComponent:
     """Resolved local paths for one cached toolchain component."""
 
     component: str
-    archive_path: Path
+    archive_path: Path | None
     root_dir: Path
     sha256: str
 
@@ -234,7 +234,8 @@ def _unpacked_entrypoint_exists(comp_root: Path, component: str) -> bool:
     if component == "compiler":
         return (comp_root / "build" / "rattle").is_file()
     if component == "checked":
-        return (comp_root / "build" / "checked").is_dir()
+        checked_dir = comp_root / "build" / "checked"
+        return checked_dir.is_dir() and any(checked_dir.glob("*.tar"))
     if component == "wasm":
         return (comp_root / "src" / "cli.ts").is_file()
     return False
@@ -265,14 +266,14 @@ def ensure_component(
             and marker.read_text(encoding="utf-8").strip() == asset.sha256
             and _unpacked_entrypoint_exists(comp_root, component)
         ):
-            archive_path = (
+            candidate = (
                 source_dir.expanduser().resolve() / asset.filename
                 if source_dir is not None
                 else root / "archives" / asset.sha256 / asset.filename
             )
             return CachedComponent(
                 component=component,
-                archive_path=archive_path,
+                archive_path=candidate if candidate.is_file() else None,
                 root_dir=comp_root,
                 sha256=asset.sha256,
             )

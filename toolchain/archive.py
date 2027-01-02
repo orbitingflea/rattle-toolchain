@@ -15,6 +15,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import IO
 
 from .manifest import STDLIB_CRATES
 
@@ -221,8 +222,17 @@ def _validate_component_files(
         raise ArchiveError(f"Unknown component {component!r}")
 
 
-def _is_ustar_header(header: bytes) -> bool:
-    return len(header) >= 262 and header[257:262] == b"ustar"
+def _validate_inner_tar_stream(stream: IO[bytes], archive_name: str, norm: str) -> None:
+    try:
+        with tarfile.open(fileobj=stream, mode="r|") as inner:
+            if next(iter(inner), None) is None:
+                raise ArchiveError(f"{archive_name}: empty checked proof tar {norm!r}")
+            for _ in inner:
+                pass
+    except (tarfile.TarError, EOFError, OSError) as exc:
+        raise ArchiveError(
+            f"{archive_name}: invalid or truncated checked proof tar {norm!r}: {exc}"
+        ) from exc
 
 
 def _scan_or_extract(
@@ -257,13 +267,14 @@ def _scan_or_extract(
             for member in tf:
                 member_count += 1
                 norm = _validate_member_safety(member)
-                if not norm:
-                    continue
 
                 if member.uid != 0 or member.gid != 0:
                     non_zero_owner = True
                 if member.mtime != 0:
                     non_zero_mtime = True
+                if not norm:
+                    continue
+
                 if norm in seen_all:
                     duplicates.append(norm)
                 else:
@@ -308,16 +319,14 @@ def _scan_or_extract(
                                 f"{path.name}: unreadable file {norm!r}"
                             )
                         with extracted, target.open("wb") as out:
-                            if is_checked_tar:
-                                head = extracted.read(512)
-                                if not _is_ustar_header(head):
-                                    raise ArchiveError(
-                                        f"{path.name}: invalid tar header in {norm!r}"
-                                    )
-                                out.write(head)
                             shutil.copyfileobj(
                                 extracted, out, length=_HASH_CHUNK_BYTES
                             )
+                        if is_checked_tar:
+                            with target.open("rb") as verify_handle:
+                                _validate_inner_tar_stream(
+                                    verify_handle, path.name, norm
+                                )
                         mode = stat.S_IMODE(member.mode) & 0o777
                         os.chmod(target, mode or 0o644)
                 elif is_checked_tar:
@@ -325,11 +334,7 @@ def _scan_or_extract(
                     if extracted is None:
                         raise ArchiveError(f"{path.name}: unreadable file {norm!r}")
                     with extracted:
-                        head = extracted.read(512)
-                        if not _is_ustar_header(head):
-                            raise ArchiveError(
-                                f"{path.name}: invalid tar header in {norm!r}"
-                            )
+                        _validate_inner_tar_stream(extracted, path.name, norm)
     except (tarfile.TarError, gzip.BadGzipFile, zlib.error, EOFError) as exc:
         raise ArchiveError(f"{path.name}: corrupt or truncated archive: {exc}") from exc
 

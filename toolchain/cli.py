@@ -29,7 +29,9 @@ def _add_common_manifest_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def _add_source_args(parser: argparse.ArgumentParser) -> None:
+def _add_source_args(
+    parser: argparse.ArgumentParser, *, include_cache: bool = True
+) -> None:
     parser.add_argument(
         "--release",
         default=None,
@@ -40,12 +42,13 @@ def _add_source_args(parser: argparse.ArgumentParser) -> None:
         default="all",
         help="Comma-separated components: compiler, checked, wasm, or all",
     )
-    parser.add_argument(
-        "--cache-dir",
-        type=Path,
-        default=None,
-        help="Persistent cache directory (default: $RATTLE_TOOLCHAIN_CACHE or XDG cache)",
-    )
+    if include_cache:
+        parser.add_argument(
+            "--cache-dir",
+            type=Path,
+            default=None,
+            help="Persistent cache directory (default: $RATTLE_TOOLCHAIN_CACHE or XDG cache)",
+        )
     parser.add_argument(
         "--source-dir",
         type=Path,
@@ -95,7 +98,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Verify release checksums, archive safety/layout, notices, and smoke runs",
     )
     _add_common_manifest_args(p_verify)
-    _add_source_args(p_verify)
+    _add_source_args(p_verify, include_cache=False)
     p_verify.add_argument(
         "--dir",
         dest="local_dir",
@@ -191,7 +194,9 @@ def _cmd_fetch(args: argparse.Namespace) -> int:
             "env": env,
             "components": {
                 comp: {
-                    "archive": str(item.archive_path),
+                    "archive": (
+                        str(item.archive_path) if item.archive_path is not None else None
+                    ),
                     "root_dir": str(item.root_dir),
                     "sha256": item.sha256,
                 }
@@ -234,7 +239,6 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         release,
         components=components,
         local_dir=local_dir,
-        cache_dir=args.cache_dir,
         base_url=args.base_url,
         check_notices=not args.no_notices,
         run_smoke=not args.no_smoke,

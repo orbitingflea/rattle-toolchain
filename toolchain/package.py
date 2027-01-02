@@ -32,7 +32,7 @@ _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _SAFE_TAG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _CHECKED_FILE_RE = re.compile(r"^[0-9a-f]{64}\.tar$")
 _WASM_EXCLUDE_DIRS = frozenset({".git", "node_modules", "build", "__pycache__"})
-_WASM_EXCLUDE_FILES = frozenset({".DS_Store"})
+_WASM_EXCLUDE_FILES = frozenset({".git", ".DS_Store"})
 
 
 class PackageError(RuntimeError):
@@ -47,6 +47,10 @@ class PackageResult:
     checksums_path: Path
     manifest_entry_path: Path
     archive_reports: tuple[ArchiveReport, ...]
+
+
+def _raise_walk_error(exc: OSError) -> None:
+    raise PackageError(f"Unreadable directory during packaging: {exc}") from exc
 
 
 def _collect_dereferenced_entries(
@@ -64,7 +68,9 @@ def _collect_dereferenced_entries(
         entries[root_arc] = None
     boundary_resolved = (boundary_dir or base_dir).resolve()
 
-    for current_root, dirs, files in os.walk(base_dir, followlinks=True):
+    for current_root, dirs, files in os.walk(
+        base_dir, followlinks=True, onerror=_raise_walk_error
+    ):
         cur_path = Path(current_root)
         cur_resolved = cur_path.resolve()
         next_dirs: list[str] = []
@@ -199,6 +205,7 @@ def _write_tar_gz(output_path: Path, entries: list[tuple[str, Path | None]]) -> 
 
 def _resolve_rattle_subtree(rattle_dir: Path) -> tuple[Path, Path, Path]:
     """Return `(rattle_pkg_dir, license_file, notice_file)` supporting both repo root and `rattle/` subdir."""
+    rattle_root = rattle_dir.resolve()
     if (rattle_dir / "rattle" / "library").is_dir():
         pkg_dir = rattle_dir / "rattle"
     else:
@@ -212,10 +219,15 @@ def _resolve_rattle_subtree(rattle_dir: Path) -> tuple[Path, Path, Path]:
     notice_file = (
         pkg_dir / "NOTICE" if (pkg_dir / "NOTICE").is_file() else rattle_dir / "NOTICE"
     )
+    resolved_files: list[Path] = []
     for label, path in (("LICENSE", license_file), ("NOTICE", notice_file)):
         if not path.is_file():
             raise PackageError(f"Missing required {label} in {rattle_dir}")
-    return pkg_dir, license_file.resolve(), notice_file.resolve()
+        resolved = path.resolve()
+        if not resolved.is_relative_to(rattle_root):
+            raise PackageError(f"{label} symlink escapes source tree: {path} -> {resolved}")
+        resolved_files.append(resolved)
+    return pkg_dir, resolved_files[0], resolved_files[1]
 
 
 def _build_compiler_entries(
@@ -225,9 +237,12 @@ def _build_compiler_entries(
     notice_file: Path,
     extract_root: str,
 ) -> list[tuple[str, Path | None]]:
+    rattle_root = rattle_dir.resolve()
     rattle_bin = (pkg_dir / "build" / "rattle").resolve()
     if not rattle_bin.is_file():
         raise PackageError(f"Missing prebuilt Rattle binary: {pkg_dir / 'build' / 'rattle'}")
+    if not rattle_bin.is_relative_to(rattle_root):
+        raise PackageError(f"Rattle binary symlink escapes source tree: {rattle_bin}")
     if not (rattle_bin.stat().st_mode & stat.S_IXUSR):
         raise PackageError(f"Rattle binary is not executable: {rattle_bin}")
 
@@ -276,10 +291,16 @@ def _build_checked_entries(
             raise PackageError(f"Checked archive symlink escapes source tree: {child}")
         if not resolved.is_file() or resolved.stat().st_size < 512:
             raise PackageError(f"Invalid or empty checked proof archive: {child}")
-        with resolved.open("rb") as handle:
-            head = handle.read(512)
-        if len(head) < 262 or head[257:262] != b"ustar":
-            raise PackageError(f"Checked proof file is not a valid tar archive: {child}")
+        try:
+            with tarfile.open(resolved, mode="r|") as inner:
+                if next(iter(inner), None) is None:
+                    raise PackageError(f"Empty checked proof tar archive: {child}")
+                for _ in inner:
+                    pass
+        except (tarfile.TarError, EOFError, OSError) as exc:
+            raise PackageError(
+                f"Checked proof file is not a valid tar archive: {child} ({exc})"
+            ) from exc
         entries[f"build/checked/{child.name}"] = resolved
         tar_count += 1
 
@@ -324,6 +345,8 @@ def package_release(
     release_tag = tag or f"rattle-{rattle_short}-wasm-{wasm_short}"
     if not _SAFE_TAG_RE.match(release_tag) or release_tag in (".", ".."):
         raise PackageError(f"Unsafe release tag: {release_tag!r}")
+    if not _SAFE_TAG_RE.match(platform) or platform in (".", ".."):
+        raise PackageError(f"Unsafe platform name: {platform!r}")
 
     out_resolved = out_dir.resolve()
     if out_resolved.is_relative_to(rattle_dir.resolve()) or out_resolved.is_relative_to(
