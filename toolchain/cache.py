@@ -105,8 +105,10 @@ def fetch_text_url(url: str, *, retries: int = 3, timeout: float = 30.0) -> str:
             )
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return resp.read().decode("utf-8")
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except (urllib.error.URLError, TimeoutError, OSError, UnicodeDecodeError) as exc:
             last_error = exc
+            if isinstance(exc, UnicodeDecodeError):
+                break
             if attempt < retries:
                 time.sleep(min(2.0 * attempt, 5.0))
     raise CacheError(f"Failed to fetch {url}: {last_error}")
@@ -266,11 +268,7 @@ def ensure_component(
             and marker.read_text(encoding="utf-8").strip() == asset.sha256
             and _unpacked_entrypoint_exists(comp_root, component)
         ):
-            candidate = (
-                source_dir.expanduser().resolve() / asset.filename
-                if source_dir is not None
-                else root / "archives" / asset.sha256 / asset.filename
-            )
+            candidate = root / "archives" / asset.sha256 / asset.filename
             return CachedComponent(
                 component=component,
                 archive_path=candidate if candidate.is_file() else None,

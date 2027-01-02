@@ -361,8 +361,18 @@ def verify_release(
                 )
             )
         else:
-            sums_text = sums_path.read_text(encoding="utf-8")
-            checks.append(_check_sha256sums_against_manifest(sums_text, release))
+            try:
+                sums_text = sums_path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                checks.append(
+                    CheckResult(
+                        "checksums:file",
+                        "failed",
+                        f"Failed to read {release.checksums_file}: {exc}",
+                    )
+                )
+            else:
+                checks.append(_check_sha256sums_against_manifest(sums_text, release))
     else:
         sums_url = (
             f"{base_url.rstrip('/')}/{release.checksums_file}"

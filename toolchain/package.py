@@ -370,19 +370,17 @@ def package_release(
     checked_path = out_dir / checked_filename
     wasm_path = out_dir / wasm_filename
 
-    _write_tar_zst(
-        compiler_path,
-        _build_compiler_entries(
-            rattle_dir, pkg_dir, license_file, notice_file, compiler_root
-        ),
-        zstd_level=zstd_level,
+    compiler_entries = _build_compiler_entries(
+        rattle_dir, pkg_dir, license_file, notice_file, compiler_root
     )
-    _write_tar_zst(
-        checked_path,
-        _build_checked_entries(rattle_dir, pkg_dir, license_file, notice_file),
-        zstd_level=zstd_level,
+    checked_entries = _build_checked_entries(
+        rattle_dir, pkg_dir, license_file, notice_file
     )
-    _write_tar_gz(wasm_path, _build_wasm_entries(wasm_dir, wasm_root))
+    wasm_entries = _build_wasm_entries(wasm_dir, wasm_root)
+
+    _write_tar_zst(compiler_path, compiler_entries, zstd_level=zstd_level)
+    _write_tar_zst(checked_path, checked_entries, zstd_level=zstd_level)
+    _write_tar_gz(wasm_path, wasm_entries)
 
     try:
         reports = (

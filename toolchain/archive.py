@@ -225,10 +225,14 @@ def _validate_component_files(
 def _validate_inner_tar_stream(stream: IO[bytes], archive_name: str, norm: str) -> None:
     try:
         with tarfile.open(fileobj=stream, mode="r|") as inner:
-            if next(iter(inner), None) is None:
+            count = 0
+            for inner_member in inner:
+                _validate_member_safety(inner_member)
+                count += 1
+            if count == 0:
                 raise ArchiveError(f"{archive_name}: empty checked proof tar {norm!r}")
-            for _ in inner:
-                pass
+    except ArchiveError:
+        raise
     except (tarfile.TarError, EOFError, OSError) as exc:
         raise ArchiveError(
             f"{archive_name}: invalid or truncated checked proof tar {norm!r}: {exc}"
