@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import hashlib
 import os
@@ -24,7 +25,7 @@ CacheTier = Literal["interface", "native", "native-o3", "interpret", "wasm"]
 _HASH_CHUNK_BYTES = 1 << 20
 _SOURCE_SUFFIXES = (".rt", ".rs")
 _CACHE_ENTRY_MARKER = ".rtest-stdlib-cache"
-_CACHE_ENTRY_MARKER_CONTENT = b"rtest-stdlib-v1\n"
+_CACHE_ENTRY_MARKER_CONTENT = b"rtest-stdlib-v2\n"
 _CACHE_KEY_RE = re.compile(r"^[0-9a-f]{32}$")
 
 
@@ -89,26 +90,29 @@ def _collect_source_files(src_dir: Path) -> list[Path]:
     if not src_dir.is_dir():
         return files
     root_stat = os.stat(src_dir)
-    root_id = (root_stat.st_dev, root_stat.st_ino)
+    visited: set[tuple[int, int]] = {(root_stat.st_dev, root_stat.st_ino)}
 
-    def _walk(directory: Path, ancestors: frozenset[tuple[int, int]]) -> None:
+    def _walk(directory: Path) -> None:
         with os.scandir(directory) as entries:
             sorted_entries = sorted(entries, key=lambda entry: entry.name)
         for entry in sorted_entries:
             entry_path = Path(entry.path)
             try:
                 st = entry.stat(follow_symlinks=True)
-            except OSError:
-                continue
+            except OSError as exc:
+                if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                    continue
+                raise
             if stat.S_ISDIR(st.st_mode):
                 dir_id = (st.st_dev, st.st_ino)
-                if dir_id in ancestors:
+                if dir_id in visited:
                     continue
-                _walk(entry_path, ancestors | {dir_id})
+                visited.add(dir_id)
+                _walk(entry_path)
             elif stat.S_ISREG(st.st_mode) and entry_path.suffix in _SOURCE_SUFFIXES:
                 files.append(entry_path)
 
-    _walk(src_dir, frozenset({root_id}))
+    _walk(src_dir)
     files.sort(key=lambda p: p.relative_to(src_dir).as_posix())
     return files
 
@@ -116,7 +120,7 @@ def _collect_source_files(src_dir: Path) -> list[Path]:
 def compute_stdlib_cache_key(rattle_home: Path, rattle_bin: Path) -> str:
     """Compute a content hash of the compiler binary and all standard library sources."""
     digest = hashlib.sha256()
-    digest.update(b"rtest-stdlib-v1\0")
+    digest.update(b"rtest-stdlib-v2\0")
     _hash_file_into(digest, rattle_bin)
     digest.update(b"\0")
     for crate_name, _ in STDLIB_DAG:

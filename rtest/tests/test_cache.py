@@ -304,6 +304,7 @@ def test_cli_interpret_run_holds_cache_lock_against_concurrent_clean(
         stderr=subprocess.PIPE,
         text=True,
     )
+    clean_proc: subprocess.Popen[str] | None = None
     try:
         deadline = time.monotonic() + 10.0
         while not ready_flag.exists() and time.monotonic() < deadline:
@@ -352,9 +353,10 @@ def test_cli_interpret_run_holds_cache_lock_against_concurrent_clean(
         clean_stdout, clean_stderr = clean_proc.communicate(timeout=10.0)
     finally:
         release_flag.write_text("go", encoding="utf-8")
-        if run_proc.poll() is None:
-            run_proc.kill()
-            run_proc.wait()
+        for proc in (run_proc, clean_proc):
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                proc.wait()
 
     assert run_proc.returncode == 0, run_stderr + run_stdout
     assert clean_proc.returncode == 0, clean_stderr + clean_stdout
