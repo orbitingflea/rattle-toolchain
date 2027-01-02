@@ -7,7 +7,13 @@ import pytest
 from xrun.env import ToolchainError
 from xrun.graph import CrateOptions, CrateSpec, resolve_crate_graph
 from xrun.models import parse_interpreter_outcome
-from xrun.native import build_native, list_tests, run_interpret, run_native
+from xrun.native import (
+    build_native,
+    list_tests,
+    parse_test_list_line,
+    run_interpret,
+    run_native,
+)
 from xrun.stdlib import clean_cache, compute_stdlib_cache_key, ensure_stdlib
 from xrun.wasm import run_wasm
 
@@ -70,7 +76,7 @@ def test_native_interpret_wasm_and_test_list(fake_toolchain, tmp_path: Path) -> 
         "//@stdout=hello 42\n"
         "//@echo-args=1\n"
         "//@wasm-missing=sample::foo needs ioctl\n"
-        "//@tests=aaa111 sample::t_ok\\nbbb222 sample::t_panic panics boom\n",
+        "//@tests=aaa111 sample::t_ok\\nbbb222 sample::t_panic panics 626f6f6d\\nccc333 sample::t_ign ignored\\nddd444 sample::t_any_panic panics \n",
         encoding="utf-8",
     )
     graph = resolve_crate_graph(prog)
@@ -99,12 +105,34 @@ def test_native_interpret_wasm_and_test_list(fake_toolchain, tmp_path: Path) -> 
     assert interp.seed == 3
 
     tests = list_tests(fake_toolchain, graph)
-    assert len(tests) == 2
+    assert len(tests) == 4
     assert tests[0].test_id == "aaa111"
     assert tests[0].should_panic is False
+    assert tests[0].ignored is False
     assert tests[1].test_id == "bbb222"
     assert tests[1].should_panic is True
     assert tests[1].expected == "boom"
+    assert tests[2].test_id == "ccc333"
+    assert tests[2].ignored is True
+    assert tests[2].should_panic is False
+    assert tests[3].test_id == "ddd444"
+    assert tests[3].should_panic is True
+    assert tests[3].expected == ""
+
+    with pytest.raises(ToolchainError, match="Invalid hex panic message"):
+        parse_test_list_line("aaa111 sample::bad panics not-hex")
+
+
+def test_max_type_depth_propagates_to_object_and_link(
+    fake_toolchain, tmp_path: Path
+) -> None:
+    prog = tmp_path / "deep.rt"
+    prog.write_text("//@stdout=ok\n", encoding="utf-8")
+    graph = resolve_crate_graph(prog)
+    opts = CrateOptions(max_type_depth=256)
+    res = run_native(fake_toolchain, graph, options=opts)
+    assert res.kind == "ok"
+    assert res.stdout == "ok\n"
 
 
 def test_wasm_rejects_nested_deps_and_unsupported_options(
@@ -134,6 +162,19 @@ def test_wasm_rejects_nested_deps_and_unsupported_options(
     )
     assert res_opt.kind == "compile_error"
     assert "--feature" in res_opt.detail
+
+    renamed_graph = resolve_crate_graph(app, crate_name="custom_app")
+    res_renamed = run_wasm(fake_toolchain, renamed_graph)
+    assert res_renamed.kind == "compile_error"
+    assert "derives crate name 'app'" in res_renamed.detail
+
+    flat_main = tmp_path / "flat-pkg" / "main.rt"
+    flat_main.parent.mkdir()
+    flat_main.write_text("\n", encoding="utf-8")
+    flat_graph = resolve_crate_graph(flat_main)
+    res_flat = run_wasm(fake_toolchain, flat_graph)
+    assert res_flat.kind == "compile_error"
+    assert "cannot build it as 'flat_pkg'" in res_flat.detail
 
     no_wasm = fake_toolchain.__class__(
         rattle_home=fake_toolchain.rattle_home,

@@ -31,9 +31,33 @@ from xrun.models import (
 )
 from xrun.stdlib import LIBRARY_CRATES_ARG, StdlibProfile, ensure_stdlib
 
-TEST_LINE_RE = re.compile(
-    r"^(?P<id>[0-9a-fA-F]+)\s+(?P<name>\S+)(?:\s+panics(?:\s+(?P<msg>.*))?)?$"
-)
+TEST_ID_RE = re.compile(r"^[0-9a-fA-F]+$")
+
+
+def parse_test_list_line(raw_line: str) -> TestEntry:
+    """Parse one line of `rattle test-list` output, decoding hex panic messages."""
+    parts = raw_line.strip().split()
+    if len(parts) < 2 or not TEST_ID_RE.match(parts[0]):
+        raise ToolchainError(f"Unrecognized `rattle test-list` line: {raw_line!r}")
+    test_id, name, rest = parts[0], parts[1], parts[2:]
+    if not rest:
+        return TestEntry(test_id=test_id, name=name, should_panic=False)
+    if rest == ["ignored"]:
+        return TestEntry(test_id=test_id, name=name, should_panic=False, ignored=True)
+    if rest[0] == "panics":
+        if len(rest) == 1:
+            return TestEntry(test_id=test_id, name=name, should_panic=True)
+        if len(rest) == 2:
+            try:
+                expected = bytes.fromhex(rest[1]).decode("utf-8", errors="replace")
+            except ValueError as exc:
+                raise ToolchainError(
+                    f"Invalid hex panic message in `rattle test-list` line: {raw_line!r}"
+                ) from exc
+            return TestEntry(
+                test_id=test_id, name=name, should_panic=True, expected=expected
+            )
+    raise ToolchainError(f"Unrecognized `rattle test-list` line: {raw_line!r}")
 
 
 def _interface_flags(
@@ -175,6 +199,8 @@ def build_native(
             ]
             if profile == "o3":
                 obj_cmd.append("-O3")
+            if options.max_type_depth is not None:
+                obj_cmd.extend(["--max-type-depth", str(options.max_type_depth)])
             if options.threads is not None:
                 obj_cmd.extend(["--threads", str(options.threads)])
             obj_cmd.append(str(rtb))
@@ -187,21 +213,21 @@ def build_native(
 
         entry = graph[-1]
         link_tmp = output_path.parent / f".{output_path.name}.{os.getpid()}.tmp"
+        link_cmd = [
+            str(paths.rattle_bin),
+            "link",
+            "--unproved",
+            "--crate-name",
+            entry.name,
+            "--output",
+            str(link_tmp),
+        ]
+        if options.max_type_depth is not None:
+            link_cmd.extend(["--max-type-depth", str(options.max_type_depth)])
+        link_cmd.extend(str(path) for path in stdlib_objects)
+        link_cmd.extend(str(path) for path in user_objects)
         try:
-            run_checked(
-                [
-                    str(paths.rattle_bin),
-                    "link",
-                    "--unproved",
-                    "--crate-name",
-                    entry.name,
-                    "--output",
-                    str(link_tmp),
-                    *(str(path) for path in stdlib_objects),
-                    *(str(path) for path in user_objects),
-                ],
-                timeout=timeout,
-            )
+            run_checked(link_cmd, timeout=timeout)
             os.replace(link_tmp, output_path)
         finally:
             if link_tmp.exists():
@@ -541,22 +567,7 @@ def list_tests(
 
         entries: list[TestEntry] = []
         for raw_line in out_path.read_text(encoding="utf-8").splitlines():
-            line = raw_line.rstrip()
-            if not line:
+            if not raw_line.strip():
                 continue
-            match = TEST_LINE_RE.match(line)
-            if match is None:
-                raise ToolchainError(
-                    f"Unrecognized `rattle test-list` line: {raw_line!r}"
-                )
-            should_panic = " panics" in raw_line
-            expected = (match.group("msg") or "").strip() if should_panic else ""
-            entries.append(
-                TestEntry(
-                    test_id=match.group("id"),
-                    name=match.group("name"),
-                    should_panic=should_panic,
-                    expected=expected,
-                )
-            )
+            entries.append(parse_test_list_line(raw_line))
         return entries

@@ -21,7 +21,13 @@ from xrun.models import (
     TestEntry,
     parse_interpreter_outcome,
 )
-from xrun.native import build_native, list_tests, run_interpret, run_native
+from xrun.native import (
+    build_native,
+    list_tests,
+    parse_test_list_line,
+    run_interpret,
+    run_native,
+)
 from xrun.stdlib import StdlibArtifacts, StdlibProfile, ensure_stdlib
 from xrun.wasm import build_wasm, run_wasm
 
@@ -50,6 +56,7 @@ __all__ = [
     "list_tests",
     "parse_dep_spec",
     "parse_interpreter_outcome",
+    "parse_test_list_line",
     "require_wasm",
     "resolve_crate_graph",
     "resolve_toolchain",

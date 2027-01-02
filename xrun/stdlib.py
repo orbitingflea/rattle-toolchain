@@ -216,6 +216,7 @@ def _ensure_bodies_and_objects(
                     crate,
                     "--output",
                     str(stage / f"{crate}.o"),
+                    *_depth_flags(max_type_depth),
                 ]
                 if profile == "o3":
                     cmd.append("-O3")

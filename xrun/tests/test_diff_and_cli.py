@@ -119,6 +119,13 @@ def test_cli_rejects_args_with_interpret_and_handles_run_and_cache(
     assert main([*base_flags, "run", "--backend", "native", str(prog), "--", "x"]) == 0
     assert capsys.readouterr().out == "echo|x\n"
 
+    bad = tmp_path / "bad.rt"
+    bad.write_text("//@compile-error\n", encoding="utf-8")
+    assert main([*base_flags, "run", "--backend", "native", str(bad)]) == 1
+    bad_err = capsys.readouterr().err
+    assert bad_err.count("synthetic compile failure") == 1
+    assert bad_err.startswith("rattle-xrun [native] compile_error:\n")
+
 
 def test_live_end_to_end_when_real_toolchain_present(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]

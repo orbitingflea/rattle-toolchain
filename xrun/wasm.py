@@ -55,7 +55,21 @@ def _wasm_lock_path(paths: ToolchainPaths, wasm_dir: Path) -> Path:
     return paths.cache_dir / "locks" / f"wasm-{digest}.lock"
 
 
+def _ygg_derived_crate_name(source: Path) -> str:
+    resolved = source.expanduser().resolve()
+    stem = resolved.stem
+    own = resolved.parent.parent.name if stem in ("main", "lib") else stem
+    return own.replace("-", "_")
+
+
 def _validate_wasm_graph(graph: Sequence[CrateSpec], options: CrateOptions) -> None:
+    entry = graph[-1]
+    wasm_name = _ygg_derived_crate_name(entry.root)
+    if wasm_name != entry.name:
+        raise ToolchainError(
+            f"WebAssembly backend (ygg-rattle-wasm) derives crate name {wasm_name!r} "
+            f"from {entry.root} and cannot build it as {entry.name!r}"
+        )
     for spec in graph[:-1]:
         nested = user_crate_deps(spec)
         if nested:

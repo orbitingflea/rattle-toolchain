@@ -46,6 +46,7 @@ class TestEntry:
     name: str
     should_panic: bool
     expected: str = ""
+    ignored: bool = False
 
 
 class CompileFailure(RuntimeError):

@@ -91,6 +91,7 @@ def main():
             "crate": opts["--crate-name"],
             "directives": parse_directives(src),
             "ifaces": opts.get("--interface", []),
+            "max_type_depth": opts.get("--max-type-depth", "128"),
         }
         out.write_text(json.dumps(meta), encoding="utf-8")
         exp = Path(opts["--export-output"])
@@ -102,12 +103,28 @@ def main():
 
     if step == "object":
         body = json.loads(Path(positionals[0]).read_text(encoding="utf-8"))
+        depth = opts.get("--max-type-depth", "128")
+        if body.get("max_type_depth", "128") != depth:
+            sys.stderr.write(
+                f"error: {positionals[0]} was built with `--max-type-depth {body.get('max_type_depth', '128')}`, "
+                f"and this step was given `--max-type-depth {depth}`\n"
+            )
+            return 1
         body["o3"] = "-O3" in opts.get("flags", [])
         body["exports_count"] = len(positionals) - 1
         out.write_text(json.dumps(body), encoding="utf-8")
         return 0
 
     if step == "link":
+        depth = opts.get("--max-type-depth", "128")
+        for obj_path in positionals:
+            obj_data = json.loads(Path(obj_path).read_text(encoding="utf-8"))
+            if obj_data.get("max_type_depth", "128") != depth:
+                sys.stderr.write(
+                    f"error: {obj_path} was built with `--max-type-depth {obj_data.get('max_type_depth', '128')}`, "
+                    f"and this step was given `--max-type-depth {depth}`\n"
+                )
+                return 1
         entry_obj = json.loads(Path(positionals[-1]).read_text(encoding="utf-8"))
         directives = entry_obj.get("directives", {})
         is_o3 = entry_obj.get("o3", False)

@@ -372,14 +372,21 @@ def _cmd_run(
 
     if args.json:
         print(json.dumps(result_to_dict(res), indent=2))
+    elif res.kind == "compile_error":
+        print(
+            f"rattle-xrun [{res.backend}] compile_error:\n{res.detail}",
+            file=sys.stderr,
+        )
     else:
         if res.stdout:
             sys.stdout.write(res.stdout)
         if res.stderr:
             sys.stderr.write(res.stderr)
-        if res.kind in ("fault", "deadlock", "compile_error", "timeout", "error"):
+        if res.kind in ("fault", "deadlock", "timeout", "error"):
+            prefix = "\n" if res.stderr and not res.stderr.endswith("\n") else ""
             print(
-                f"rattle-xrun [{res.backend}] {res.kind}: {res.detail}", file=sys.stderr
+                f"{prefix}rattle-xrun [{res.backend}] {res.kind}: {res.detail}",
+                file=sys.stderr,
             )
 
     if res.kind == "ok":
@@ -485,6 +492,7 @@ def _cmd_test_list(paths: ToolchainPaths, args: argparse.Namespace) -> int:
                         "name": entry.name,
                         "should_panic": entry.should_panic,
                         "expected": entry.expected,
+                        "ignored": entry.ignored,
                     }
                     for entry in entries
                 ],
@@ -494,7 +502,9 @@ def _cmd_test_list(paths: ToolchainPaths, args: argparse.Namespace) -> int:
     else:
         for entry in entries:
             suffix = ""
-            if entry.should_panic:
+            if entry.ignored:
+                suffix = " [ignored]"
+            elif entry.should_panic:
                 suffix = (
                     f" [should_panic: {entry.expected}]"
                     if entry.expected
