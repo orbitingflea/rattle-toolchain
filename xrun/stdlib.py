@@ -19,6 +19,8 @@ from xrun.graph import STDLIB_CRATES, STDLIB_DEPS
 
 StdlibProfile = Literal["dev", "o3"]
 CACHE_SCHEMA_VERSION = "v1"
+CACHE_MARKER_NAME = ".rattle-xrun-cache"
+CACHE_MARKER_CONTENT = "rattle-xrun-stdlib-cache-v1\n"
 LIBRARY_CRATES_ARG = ",".join(STDLIB_CRATES)
 
 
@@ -293,6 +295,22 @@ def _ensure_mirs(
     return mirs
 
 
+def _ensure_cache_root(stdlib_root: Path) -> None:
+    if stdlib_root.exists():
+        if not stdlib_root.is_dir():
+            raise ToolchainError(f"Cache path {stdlib_root} is not a directory")
+        marker = stdlib_root / CACHE_MARKER_NAME
+        if not marker.is_file() and any(stdlib_root.iterdir()):
+            raise ToolchainError(
+                f"Refusing to use non-empty directory {stdlib_root} without "
+                f"{CACHE_MARKER_NAME} marker"
+            )
+    stdlib_root.mkdir(parents=True, exist_ok=True)
+    marker = stdlib_root / CACHE_MARKER_NAME
+    if not marker.exists():
+        marker.write_text(CACHE_MARKER_CONTENT, encoding="utf-8")
+
+
 def ensure_stdlib(
     paths: ToolchainPaths,
     *,
@@ -304,10 +322,12 @@ def ensure_stdlib(
 ) -> StdlibArtifacts:
     """Materialize requested stdlib artifacts in the content-addressed cache."""
     cache_key = compute_stdlib_cache_key(paths, max_type_depth=max_type_depth)
-    root = paths.cache_dir / "stdlib" / cache_key
+    stdlib_root = paths.cache_dir / "stdlib"
+    root = stdlib_root / cache_key
     lock_path = paths.cache_dir / "locks" / f"stdlib-{cache_key}.lock"
 
     with file_lock(lock_path):
+        _ensure_cache_root(stdlib_root)
         interfaces, codegen_interfaces = _ensure_interfaces(
             paths, root, max_type_depth=max_type_depth, timeout=timeout
         )
@@ -349,6 +369,11 @@ def ensure_stdlib(
 def clean_cache(paths: ToolchainPaths) -> Path:
     """Delete cached stdlib artifacts under paths.cache_dir/stdlib."""
     stdlib_dir = paths.cache_dir / "stdlib"
-    if stdlib_dir.exists():
-        shutil.rmtree(stdlib_dir)
+    if not stdlib_dir.exists():
+        return stdlib_dir
+    if not (stdlib_dir / CACHE_MARKER_NAME).is_file():
+        raise ToolchainError(
+            f"Refusing to clean {stdlib_dir}: missing {CACHE_MARKER_NAME} marker"
+        )
+    shutil.rmtree(stdlib_dir)
     return stdlib_dir

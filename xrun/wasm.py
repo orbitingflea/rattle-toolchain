@@ -62,9 +62,10 @@ def _ygg_derived_crate_name(source: Path) -> str:
     return own.replace("-", "_")
 
 
-def _validate_wasm_graph(
+def validate_wasm_request(
     paths: ToolchainPaths, graph: Sequence[CrateSpec], options: CrateOptions
-) -> None:
+) -> tuple[Path, Path, str]:
+    wasm_dir, wasm_cli, node_bin = require_wasm(paths)
     expected_compiler = (paths.rattle_home / "build" / "rattle").resolve()
     if paths.rattle_bin != expected_compiler:
         raise ToolchainError(
@@ -96,6 +97,7 @@ def _validate_wasm_graph(
             "WebAssembly backend (ygg-rattle-wasm) does not accept --feature, --edition, "
             "--env, --no-debug-assertions, or --max-type-depth"
         )
+    return wasm_dir, wasm_cli, node_bin
 
 
 def build_wasm(
@@ -110,8 +112,7 @@ def build_wasm(
     timeout: float = 60.0,
 ) -> tuple[float, tuple[MissingCapability, ...]]:
     """Compile graph to a WebAssembly module using ygg-rattle-wasm."""
-    wasm_dir, wasm_cli, node_bin = require_wasm(paths)
-    _validate_wasm_graph(paths, graph, options)
+    wasm_dir, wasm_cli, node_bin = validate_wasm_request(paths, graph, options)
 
     output_path = output.expanduser().resolve()
     output_path.parent.mkdir(parents=True, exist_ok=True)

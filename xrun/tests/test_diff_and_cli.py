@@ -141,6 +141,20 @@ def test_cli_rejects_args_with_interpret_and_handles_run_and_cache(
     )
     assert "ygg-rattle-wasm is not configured" in capsys.readouterr().err
 
+    assert (
+        main(
+            [
+                *base_flags,
+                "diff",
+                "--crate-name",
+                "other_name",
+                str(prog),
+            ]
+        )
+        == 2
+    )
+    assert "derives crate name 'echo'" in capsys.readouterr().err
+
 
 def test_cli_run_preserves_raw_binary_output(
     fake_toolchain, tmp_path: Path, capsysbinary: pytest.CaptureFixture[bytes]

@@ -69,6 +69,25 @@ def test_stdlib_cache_reuses_and_invalidates(
     cleaned = clean_cache(fake_toolchain)
     assert not cleaned.exists()
 
+    foreign_cache = tmp_path / "foreign-project"
+    foreign_stdlib = foreign_cache / "stdlib"
+    foreign_stdlib.mkdir(parents=True)
+    precious = foreign_stdlib / "keep.rt"
+    precious.write_text("fn keep() {}\n", encoding="utf-8")
+    foreign_paths = fake_toolchain.__class__(
+        rattle_home=fake_toolchain.rattle_home,
+        rattle_bin=fake_toolchain.rattle_bin,
+        library_dir=fake_toolchain.library_dir,
+        wasm_dir=fake_toolchain.wasm_dir,
+        wasm_cli=fake_toolchain.wasm_cli,
+        cache_dir=foreign_cache,
+    )
+    with pytest.raises(ToolchainError, match="missing .rattle-xrun-cache marker"):
+        clean_cache(foreign_paths)
+    with pytest.raises(ToolchainError, match="without .rattle-xrun-cache marker"):
+        ensure_stdlib(foreign_paths)
+    assert precious.is_file()
+
 
 def test_native_interpret_wasm_and_test_list(fake_toolchain, tmp_path: Path) -> None:
     prog = tmp_path / "sample.rt"

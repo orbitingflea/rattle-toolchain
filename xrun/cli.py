@@ -16,7 +16,7 @@ from xrun.diff import (
     report_to_dict,
     result_to_dict,
 )
-from xrun.env import ToolchainError, ToolchainPaths, require_wasm, resolve_toolchain
+from xrun.env import ToolchainError, ToolchainPaths, resolve_toolchain
 from xrun.graph import CrateOptions, parse_dep_spec, resolve_crate_graph
 from xrun.models import CompileFailure, RunResult
 from xrun.native import build_native, list_tests, run_interpret, run_native
@@ -26,7 +26,7 @@ from xrun.stdlib import (
     compute_stdlib_cache_key,
     ensure_stdlib,
 )
-from xrun.wasm import build_wasm, run_wasm
+from xrun.wasm import build_wasm, run_wasm, validate_wasm_request
 
 VALID_BACKENDS = ("native", "native-o3", "interpret", "wasm")
 
@@ -431,7 +431,7 @@ def _cmd_diff(
             "use --backends native,wasm when passing program arguments"
         )
     if "wasm" in backends:
-        require_wasm(paths)
+        validate_wasm_request(paths, graph, opts)
 
     results: list[RunResult] = []
     for backend in backends:
