@@ -169,6 +169,7 @@ def _compile_interpret_harness_mir(
     test_id: str,
     *,
     with_io: bool,
+    timeout_s: float | None = None,
 ) -> Path:
     kind = "io" if with_io else "plain"
     crate_name = f"rtest_interp_{kind}"
@@ -176,6 +177,7 @@ def _compile_interpret_harness_mir(
     case_dir.mkdir(parents=True, exist_ok=True)
     src_path = case_dir / f"{crate_name}.rt"
     mir_path = case_dir / f"{crate_name}.mir"
+    mir_path.unlink(missing_ok=True)
     src_path.write_text(
         render_interpret_harness(test_id, with_io=with_io), encoding="utf-8"
     )
@@ -195,6 +197,7 @@ def _compile_interpret_harness_mir(
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
+        timeout=timeout_s,
         check=False,
     )
     if proc.returncode != 0:
@@ -267,6 +270,7 @@ def _run_interpret_case_seeds(
             break
         started = time.monotonic()
         deadline = started + timeout_s
+        executed_harness = active_harness
         rc, stdout_bytes, stderr_bytes, timed_out, outcome_text = _run_interpret_once(
             active_harness,
             active_crate,
@@ -286,22 +290,35 @@ def _run_interpret_case_seeds(
             if fail_fast and stop_event.is_set():
                 break
             remaining = deadline - time.monotonic()
-            if remaining <= 0.0:
+            io_mir: Path | None = None
+            if remaining > 0.0:
+                try:
+                    io_mir = _compile_interpret_harness_mir(
+                        suite,
+                        env,
+                        case.test_id,
+                        with_io=True,
+                        timeout_s=remaining,
+                    )
+                except subprocess.TimeoutExpired:
+                    io_mir = None
+            if io_mir is None:
                 timed_out = True
                 rc = 124
                 outcome_text = ""
             else:
-                active_mir = _compile_interpret_harness_mir(
-                    suite, env, case.test_id, with_io=True
-                )
+                active_mir = io_mir
                 active_harness = "with_io"
                 active_crate = "rtest_interp_io"
+                if fail_fast and stop_event.is_set():
+                    break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0.0:
                     timed_out = True
                     rc = 124
                     outcome_text = ""
                 else:
+                    executed_harness = active_harness
                     rc, stdout_bytes, stderr_bytes, timed_out, outcome_text = (
                         _run_interpret_once(
                             active_harness,
@@ -326,7 +343,7 @@ def _run_interpret_case_seeds(
             status="passed" if status == "passed" else "failed",
             reason=reason,
             duration_s=time.monotonic() - started,
-            harness=active_harness,
+            harness=executed_harness,
             seed=seed,
             stdout=_decode_bytes(stdout_bytes),
             stderr=_decode_bytes(stderr_bytes),
