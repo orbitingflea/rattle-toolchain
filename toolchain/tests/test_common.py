@@ -198,6 +198,9 @@ def test_detect_node_version_bounds_and_timeout(
     with pytest.raises(_CustomError, match="boom"):
         detect_node_version(error_type=_CustomError)
 
-    _write_fake_node(bin_dir, "sleep 5")
-    with pytest.raises(_CustomError, match="Failed to query Node.js version"):
+    _write_fake_node(
+        bin_dir, f'exec "{sys.executable}" -c "import time; time.sleep(5)"'
+    )
+    with pytest.raises(_CustomError, match="timed out") as exc_info:
         detect_node_version(timeout=0.1, error_type=_CustomError)
+    assert isinstance(exc_info.value.__cause__, subprocess.TimeoutExpired)
