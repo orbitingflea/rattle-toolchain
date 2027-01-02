@@ -89,11 +89,23 @@ def scan_verdict_axioms(path: Path, display: str) -> list[Finding]:
             saw_entry = True
             item = m.group(1)
             findings.append(
-                _err("verdict.logic_axiom", display, lineno, item, f"Logic axiom `{item}`.")
+                _err(
+                    "verdict.logic_axiom",
+                    display,
+                    lineno,
+                    item,
+                    f"Logic axiom `{item}`.",
+                )
             )
         else:
             findings.append(
-                _err("verdict.parse_error", display, lineno, display, "Unrecognized verdict line.")
+                _err(
+                    "verdict.parse_error",
+                    display,
+                    lineno,
+                    display,
+                    "Unrecognized verdict line.",
+                )
             )
     return findings
 
@@ -108,7 +120,9 @@ def _lit(node: ast.expr) -> tuple[bool, object]:
 def scan_bazel(path: Path, display: str) -> list[Finding]:
     """Audit direct Rattle rule calls in a Bazel BUILD file using literal AST checks."""
     try:
-        tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"), filename=display)
+        tree = ast.parse(
+            path.read_text(encoding="utf-8", errors="replace"), filename=display
+        )
     except SyntaxError as exc:
         msg = f"Could not parse BUILD file: {exc.msg}"
         return [_err("bazel.parse_error", display, exc.lineno or 1, display, msg)]
@@ -148,7 +162,13 @@ def scan_bazel(path: Path, display: str) -> list[Finding]:
         if any(kw.arg is None for kw in node.keywords):
             msg = f"Target `{name}` passes `**kwargs` to `{rule}`."
             findings.append(
-                _err("bazel.dynamic_proof_arg", display, node.lineno, f"{name}:**kwargs", msg)
+                _err(
+                    "bazel.dynamic_proof_arg",
+                    display,
+                    node.lineno,
+                    f"{name}:**kwargs",
+                    msg,
+                )
             )
 
         if "proved" in kws:
@@ -156,11 +176,21 @@ def scan_bazel(path: Path, display: str) -> list[Finding]:
             ok, val = _lit(kw.value)
             if ok and (val is False or (type(val) is int and val == 0)):
                 msg = f"Target `{name}` sets `proved = False`."
-                findings.append(_err("bazel.proved_false", display, kw.lineno, name, msg))
-            elif not ok or not (val is True or val is None or (type(val) is int and val == 1)):
+                findings.append(
+                    _err("bazel.proved_false", display, kw.lineno, name, msg)
+                )
+            elif not ok or not (
+                val is True or val is None or (type(val) is int and val == 1)
+            ):
                 msg = f"Target `{name}` has non-literal `proved`."
                 findings.append(
-                    _err("bazel.dynamic_proof_arg", display, kw.lineno, f"{name}:proved", msg)
+                    _err(
+                        "bazel.dynamic_proof_arg",
+                        display,
+                        kw.lineno,
+                        f"{name}:proved",
+                        msg,
+                    )
                 )
 
         for attr, rule_id in (
@@ -176,11 +206,19 @@ def scan_bazel(path: Path, display: str) -> list[Finding]:
             if ok and isinstance(val, list) and all(isinstance(x, str) for x in val):
                 for item in val:
                     msg = f"Target `{name}` excludes `{item}` via `{attr}`."
-                    findings.append(_err(rule_id, display, kw.lineno, f"{name}:{item}", msg))
+                    findings.append(
+                        _err(rule_id, display, kw.lineno, f"{name}:{item}", msg)
+                    )
             else:
                 msg = f"Target `{name}` has non-literal `{attr}`."
                 findings.append(
-                    _err("bazel.dynamic_proof_arg", display, kw.lineno, f"{name}:{attr}", msg)
+                    _err(
+                        "bazel.dynamic_proof_arg",
+                        display,
+                        kw.lineno,
+                        f"{name}:{attr}",
+                        msg,
+                    )
                 )
 
         if "axioms" in kws:
@@ -196,7 +234,13 @@ def scan_bazel(path: Path, display: str) -> list[Finding]:
             else:
                 msg = f"Target `{name}` has non-literal `axioms`."
                 findings.append(
-                    _err("bazel.dynamic_proof_arg", display, kw.lineno, f"{name}:axioms", msg)
+                    _err(
+                        "bazel.dynamic_proof_arg",
+                        display,
+                        kw.lineno,
+                        f"{name}:axioms",
+                        msg,
+                    )
                 )
 
         for dep in ("cc_deps", "rust_deps"):
@@ -205,7 +249,13 @@ def scan_bazel(path: Path, display: str) -> list[Finding]:
                 if not (ok and val is None):
                     msg = f"Target `{name}` declares `{dep}`."
                     findings.append(
-                        _err("bazel.foreign_deps", display, kws[dep].lineno, f"{name}:{dep}", msg)
+                        _err(
+                            "bazel.foreign_deps",
+                            display,
+                            kws[dep].lineno,
+                            f"{name}:{dep}",
+                            msg,
+                        )
                     )
 
     return findings
@@ -242,7 +292,9 @@ def scan_rattle_rt(path: Path, display: str) -> list[Finding]:
                 lineno = text.count("\n", 0, match.start()) + 1
                 label = abi or "default"
                 msg = f'Foreign `extern "{label}"` block.'
-                findings.append(_err("rattle.foreign_extern", display, lineno, label, msg))
+                findings.append(
+                    _err("rattle.foreign_extern", display, lineno, label, msg)
+                )
     return findings
 
 
@@ -274,26 +326,44 @@ def _strip_antt_comments(text: str) -> str:
 
 
 def scan_antt(path: Path, display: str) -> list[Finding]:
-    """Scan an `.antt` file for `axiom` declarations, `Prim.Axiom` imports, and `{!` holes."""
+    """Scan an `.antt` file for `axiom`, `Prim.Axiom`, and `{!` holes."""
     stripped = _strip_antt_comments(path.read_text(encoding="utf-8", errors="replace"))
     findings: list[Finding] = []
     for lineno, code in enumerate(stripped.splitlines(), 1):
         if m := _ANTT_AXIOM_RE.match(code):
             name = m.group(1)
             findings.append(
-                _err("antt.axiom", display, lineno, name, f"AnTT declares axiom `{name}`.")
+                _err(
+                    "antt.axiom",
+                    display,
+                    lineno,
+                    name,
+                    f"AnTT declares axiom `{name}`.",
+                )
             )
         if m := _ANTT_PRIM_IMPORT_RE.match(code):
             tail = (m.group(1) or m.group(2) or "").strip(" {}")
-            names = [part.split(" as ", 1)[0].strip() for part in tail.split(",") if part.strip()]
+            names = [
+                part.split(" as ", 1)[0].strip()
+                for part in tail.split(",")
+                if part.strip()
+            ]
             if not names or any(n not in _PRIM_STATEMENTS for n in names):
                 msg = "Imports classical axiom from `Prim.Axiom`."
-                findings.append(_err("antt.prim_axiom", display, lineno, "Prim.Axiom", msg))
+                findings.append(
+                    _err("antt.prim_axiom", display, lineno, "Prim.Axiom", msg)
+                )
         else:
             for m_ref in _ANTT_PRIM_REF_RE.finditer(code):
                 sym = f"Prim.Axiom.{m_ref.group(1)}"
                 findings.append(
-                    _err("antt.prim_axiom", display, lineno, sym, f"Uses classical axiom `{sym}`.")
+                    _err(
+                        "antt.prim_axiom",
+                        display,
+                        lineno,
+                        sym,
+                        f"Uses classical axiom `{sym}`.",
+                    )
                 )
         if "{!" in code:
             msg = "Contains an unfilled `{! ... !}` hole."

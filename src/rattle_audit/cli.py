@@ -38,14 +38,6 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Additional directory or file glob to exclude (repeatable).",
     )
     parser.add_argument(
-        "--verdict-axioms",
-        action="append",
-        default=[],
-        type=Path,
-        metavar="FILE",
-        help="Explicit compiler-generated `.verdict.axioms` file to audit (repeatable).",
-    )
-    parser.add_argument(
         "--json",
         dest="as_json",
         action="store_true",
@@ -55,7 +47,10 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _format_text(report: AuditReport) -> str:
-    lines = [f"{f.path}:{f.line}: {f.severity} [{f.rule}]: {f.message}" for f in report.findings]
+    lines = [
+        f"{f.path}:{f.line}: {f.severity} [{f.rule}]: {f.message}"
+        for f in report.findings
+    ]
     lines.append(
         f"rattle-audit: scanned {report.scanned_files} files, "
         f"{len(report.findings)} error(s), {len(report.suppressed)} allowed"
@@ -72,9 +67,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             tuple(Path(p) for p in args.paths),
             allows=allows,
             exclude=tuple(args.exclude),
-            verdict_files=tuple(args.verdict_axioms),
         )
-    except (FileNotFoundError, OSError, ValueError) as exc:
+    except (FileNotFoundError, OSError, RuntimeError, ValueError) as exc:
         sys.stderr.write(f"rattle-audit: error: {exc}\n")
         return 2
 

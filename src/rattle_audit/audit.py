@@ -14,7 +14,15 @@ from rattle_audit.scanners import (
     scan_verdict_axioms,
 )
 
-DEFAULT_DIR_EXCLUDES = (".git", ".hg", ".venv", "venv", "__pycache__", "node_modules", "bazel-*")
+DEFAULT_DIR_EXCLUDES = (
+    ".git",
+    ".hg",
+    ".venv",
+    "venv",
+    "__pycache__",
+    "node_modules",
+    "bazel-*",
+)
 _BUILD_NAMES = frozenset({"BUILD", "BUILD.bazel"})
 
 
@@ -34,7 +42,9 @@ class AllowRule:
         return f"{self.rule}:{self.subject}@{self.path}"
 
     def matches(self, finding: Finding) -> bool:
-        if not fnmatchcase(finding.rule, self.rule) or not fnmatchcase(finding.path, self.path):
+        if not fnmatchcase(finding.rule, self.rule) or not fnmatchcase(
+            finding.path, self.path
+        ):
             return False
         subject_re = "^" + re.escape(self.subject).replace(r"\*", ".*") + "$"
         return re.match(subject_re, finding.subject) is not None
@@ -81,8 +91,16 @@ def parse_allow_spec(spec: str) -> AllowRule:
     return AllowRule(rule=rule, subject=rest or "*")
 
 
-def _is_scannable(path: Path) -> bool:
-    return path.name in _BUILD_NAMES or path.name.endswith((".rt", ".antt", ".verdict.axioms"))
+def _file_kind(path: Path) -> str | None:
+    if path.name in _BUILD_NAMES:
+        return "bazel"
+    if path.name.endswith(".rt"):
+        return "rt"
+    if path.name.endswith(".antt"):
+        return "antt"
+    if path.name.endswith(".verdict.axioms"):
+        return "verdict"
+    return None
 
 
 def _is_contained_file(path: Path, real_root: Path) -> bool:
@@ -95,38 +113,56 @@ def _raise_walk_error(err: OSError) -> None:
     raise err
 
 
-def _collect_files(paths: tuple[Path, ...], exclude: tuple[str, ...]) -> list[tuple[Path, Path]]:
+def _collect_files(
+    paths: tuple[Path, ...], exclude: tuple[str, ...]
+) -> list[tuple[Path, Path, str]]:
     unique: list[tuple[Path, Path]] = []
     seen_roots: set[Path] = set()
     for raw in paths:
-        ap = Path(os.path.abspath(raw))
-        if ap not in seen_roots:
-            seen_roots.add(ap)
-            unique.append((raw, ap))
+        if raw.is_dir():
+            resolved = raw.resolve()
+        elif raw.is_file():
+            resolved = raw.parent.resolve() / raw.name
+        else:
+            raise FileNotFoundError(f"Path does not exist: {raw}")
+        if resolved not in seen_roots:
+            seen_roots.add(resolved)
+            unique.append((raw, resolved))
 
     shared_base: Path | None = None
     if len(unique) > 1:
         dirs = [p if p.is_dir() else p.parent for _, p in unique]
         try:
-            common = Path(os.path.commonpath(dirs))
-            shared_base = common.parent if (common in dirs and common.parent != common) else common
+            shared_base = Path(os.path.commonpath(dirs))
         except ValueError:
             shared_base = None
 
     dir_excludes = (*DEFAULT_DIR_EXCLUDES, *exclude)
-    candidates: list[tuple[Path, Path]] = []
+    candidates: list[tuple[Path, Path, str]] = []
     seen_paths: set[Path] = set()
     for raw, root in unique:
         if root.is_file():
-            if not _is_scannable(root):
+            kind = _file_kind(root)
+            if kind is None:
                 raise ValueError(
                     f"Unsupported file type `{raw}`; "
                     "expected BUILD, .rt, .antt, or .verdict.axioms."
                 )
+            base = shared_base or root.parent
+            rel_p = (
+                root.relative_to(base).as_posix() if base in root.parents else root.name
+            )
+            if any(
+                fnmatchcase(root.name, p)
+                or fnmatchcase(rel_p, p)
+                or fnmatchcase(raw.as_posix(), p)
+                for p in exclude
+            ):
+                continue
             if root not in seen_paths:
                 seen_paths.add(root)
-                candidates.append((root, shared_base or root.parent))
-        elif root.is_dir():
+                candidates.append((root, base, kind))
+        else:
             base = shared_base or root
             real_root = root.resolve()
             for dirpath, dirnames, filenames in os.walk(
@@ -144,30 +180,33 @@ def _collect_files(paths: tuple[Path, ...], exclude: tuple[str, ...]) -> list[tu
                     )
                 ]
                 for fname in sorted(filenames):
-                    if fname == "BUILD" and _is_contained_file(cur / "BUILD.bazel", real_root):
+                    if fname == "BUILD" and _is_contained_file(
+                        cur / "BUILD.bazel", real_root
+                    ):
                         continue
                     fpath = cur / fname
+                    kind = _file_kind(fpath)
                     rel_p = fname if str(rel) == "." else (rel / fname).as_posix()
-                    if not _is_scannable(fpath) or not _is_contained_file(fpath, real_root):
+                    if kind is None or not _is_contained_file(fpath, real_root):
                         continue
-                    if any(fnmatchcase(fname, p) or fnmatchcase(rel_p, p) for p in exclude):
+                    if any(
+                        fnmatchcase(fname, p) or fnmatchcase(rel_p, p) for p in exclude
+                    ):
                         continue
                     if fpath not in seen_paths:
                         seen_paths.add(fpath)
-                        candidates.append((fpath, base))
-        else:
-            raise FileNotFoundError(f"Path does not exist: {raw}")
+                        candidates.append((fpath, base, kind))
 
-    files: list[tuple[Path, Path]] = []
-    seen_real: set[Path] = set()
+    files: list[tuple[Path, Path, str]] = []
+    seen_real: set[tuple[Path, str]] = set()
     for is_link in (False, True):
-        for fpath, base in candidates:
+        for fpath, base, kind in candidates:
             if fpath.is_symlink() is not is_link:
                 continue
-            real = fpath.resolve()
-            if real not in seen_real:
-                seen_real.add(real)
-                files.append((fpath, base))
+            key = (fpath.resolve(), kind)
+            if key not in seen_real:
+                seen_real.add(key)
+                files.append((fpath, base, kind))
     return files
 
 
@@ -176,34 +215,25 @@ def audit_paths(
     *,
     allows: tuple[AllowRule, ...] = (),
     exclude: tuple[str, ...] = (),
-    verdict_files: tuple[Path, ...] = (),
 ) -> AuditReport:
-    """Audit BUILD, `.rt`, `.antt`, and `.verdict.axioms` files under the given paths."""
+    """Audit BUILD, `.rt`, `.antt`, and `.verdict.axioms` files under `paths`."""
     raw_findings: list[Finding] = []
     collected = _collect_files(paths, exclude)
-    scanned_count = len(collected)
-    scanned_verdicts: set[Path] = set()
 
-    for fpath, base in collected:
-        display = fpath.relative_to(base).as_posix() if base in fpath.parents else fpath.as_posix()
-        if fpath.name in _BUILD_NAMES:
+    for fpath, base, kind in collected:
+        display = (
+            fpath.relative_to(base).as_posix()
+            if base in fpath.parents
+            else fpath.as_posix()
+        )
+        if kind == "bazel":
             raw_findings.extend(scan_bazel(fpath, display))
-        elif fpath.name.endswith(".rt"):
+        elif kind == "rt":
             raw_findings.extend(scan_rattle_rt(fpath, display))
-        elif fpath.name.endswith(".antt"):
+        elif kind == "antt":
             raw_findings.extend(scan_antt(fpath, display))
-        elif fpath.name.endswith(".verdict.axioms"):
-            scanned_verdicts.add(fpath.resolve())
+        elif kind == "verdict":
             raw_findings.extend(scan_verdict_axioms(fpath, display))
-
-    for vf in verdict_files:
-        rvf = vf.resolve()
-        if not rvf.is_file():
-            raise FileNotFoundError(f"Verdict axioms file does not exist: {vf}")
-        if rvf not in scanned_verdicts:
-            scanned_verdicts.add(rvf)
-            scanned_count += 1
-            raw_findings.extend(scan_verdict_axioms(rvf, vf.as_posix()))
 
     matched: set[int] = set()
     active: list[Finding] = []
@@ -223,8 +253,10 @@ def audit_paths(
     stale = tuple(rule for idx, rule in enumerate(allows) if idx not in matched)
     for rule in stale:
         msg = f"Allowlist `{rule.label()}` matched zero findings."
-        active.append(Finding("config.stale_allow", "error", "<config>", 1, rule.label(), msg))
+        active.append(
+            Finding("config.stale_allow", "error", "<config>", 1, rule.label(), msg)
+        )
 
     active.sort(key=lambda f: (f.path, f.line, f.rule, f.subject))
     suppressed.sort(key=lambda f: (f.path, f.line, f.rule, f.subject))
-    return AuditReport(scanned_count, tuple(active), tuple(suppressed), stale)
+    return AuditReport(len(collected), tuple(active), tuple(suppressed), stale)

@@ -112,9 +112,13 @@ h = {! todo !}
     (ws / "a_file_link.antt").symlink_to(ws / "real_dir" / "Sub.antt")
     (ws / "alias").symlink_to(ws / "real_dir", target_is_directory=True)
     (ws / "loop").symlink_to(ws, target_is_directory=True)
-    (ws / "bazel-helper.rt").write_text('extern "C" { fn bazel_file(); }\n', encoding="utf-8")
+    (ws / "bazel-helper.rt").write_text(
+        'extern "C" { fn bazel_file(); }\n', encoding="utf-8"
+    )
     (ws / "bazel-bin").mkdir()
-    (ws / "bazel-bin" / "skip.rt").write_text('extern "C" { fn ignored(); }\n', encoding="utf-8")
+    (ws / "bazel-bin" / "skip.rt").write_text(
+        'extern "C" { fn ignored(); }\n', encoding="utf-8"
+    )
 
     outside = tmp_path / "outside"
     outside.mkdir()
@@ -135,7 +139,9 @@ h = {! todo !}
         ("bazel.proved_false", "linked_crate"),
     }
     sub_findings = [f for f in report.findings if f.subject == "sub_ax"]
-    assert [(f.path, f.subject) for f in sub_findings] == [("real_dir/Sub.antt", "sub_ax")]
+    assert [(f.path, f.subject) for f in sub_findings] == [
+        ("real_dir/Sub.antt", "sub_ax")
+    ]
     rt_paths = [f.path for f in report.findings if f.rule == "rattle.foreign_extern"]
     assert rt_paths == ["bazel-helper.rt", "lib.rt"]
 
@@ -167,6 +173,26 @@ def test_allowlist_stale_allows_and_error_exits(tmp_path: Path, capsys) -> None:
     exit_stale = main(["--allow", "antt.axiom:unused", str(tmp_path)])
     assert exit_stale == 1
     assert "config.stale_allow" in capsys.readouterr().out
+
+    rt_file = tmp_path / "lib.rt"
+    rt_file.write_text('extern "C" { fn skipped(); }\n', encoding="utf-8")
+    assert main(["--exclude", "*.rt", str(rt_file)]) == 0
+    assert "scanned 0 files" in capsys.readouterr().out
+
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    (src_dir / "app.verdict.axioms").write_text(
+        "axiom app::ffi::inner, of the symbol `inner`\n", encoding="utf-8"
+    )
+    outer_verdict = tmp_path / "app.verdict.axioms"
+    outer_verdict.write_text(
+        "axiom app::ffi::outer, of the symbol `outer`\n", encoding="utf-8"
+    )
+    multi = audit_paths((src_dir, outer_verdict))
+    assert {(f.path, f.subject) for f in multi.findings} == {
+        ("src/app.verdict.axioms", "app::ffi::inner"),
+        ("app.verdict.axioms", "app::ffi::outer"),
+    }
 
     (tmp_path / "README.md").write_text("# hi\n", encoding="utf-8")
     assert main([str(tmp_path / "README.md")]) == 2
