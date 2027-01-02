@@ -1,14 +1,5 @@
-from rattle_audit.audit import audit_paths, load_config, parse_allow_spec
-from rattle_audit.model import AllowRule, AuditConfig, AuditReport, Category, Finding, Severity
+"""Minimal soundness and trust-boundary audit CLI for Rattle workspaces."""
 
-__all__ = [
-    "AllowRule",
-    "AuditConfig",
-    "AuditReport",
-    "Category",
-    "Finding",
-    "Severity",
-    "audit_paths",
-    "load_config",
-    "parse_allow_spec",
-]
+from rattle_audit.audit import AllowRule, AuditReport, Finding, audit_paths, parse_allow_spec
+
+__all__ = ["AllowRule", "AuditReport", "Finding", "audit_paths", "parse_allow_spec"]

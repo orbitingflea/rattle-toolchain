@@ -18,7 +18,7 @@ Each GitHub Release publishes:
 
 ## Soundness Audit (`rattle-audit`)
 
-`rattle-audit` inspects Rattle (`.rt`, `.rs`), AnTT (`.antt`), Bazel `BUILD`/`BUILD.bazel`/`.bzl`, and compiler-generated `.verdict.axioms` files for proof escapes (`proved = False`, `unproved`, `rattle_join`, AnTT `axiom` declarations, and `?`/`?name`/`{! ... !}` holes), trust boundaries (`axioms`, `cc_deps`/`rust_deps`, `extern` FFI blocks, `Prim.Axiom` imports, `asm fn`), missing `rattle_test` targets, and stale allowlist entries.
+`rattle-audit` inspects Bazel `BUILD`/`BUILD.bazel`, Rattle `.rt`, AnTT `.antt`, and compiler-generated `.verdict.axioms` files for explicit proof escapes (`proved = False`, `unproved`, `rattle_join`, AnTT `axiom` and `{! ... !}` holes), trust boundaries (`axioms`, `cc_deps`/`rust_deps`, foreign `extern` blocks, `Prim.Axiom`), missing `rattle_test` targets, and stale `--allow` entries.
 
 ```sh
 python3 -m pip install -e .
