@@ -1,0 +1,169 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from xrun.cli import main
+from xrun.diff import compare_results, format_diff_report
+from xrun.models import RunResult
+from xrun.tests.conftest import real_toolchain_paths
+
+
+def test_compare_results_parity_and_discrepancies() -> None:
+    ok_native = RunResult("native", "ok", 0, "42\n", "", "exit 0", 10.0, 2.0)
+    ok_interp = RunResult(
+        "interpret", "ok", 0, "42\n", "", "returned 0", 12.0, 3.0, seed=0
+    )
+    ok_wasm = RunResult("wasm", "ok", 0, "42\n", "", "exit 0", 40.0, 8.0)
+    rep = compare_results("demo.rt", [ok_native, ok_interp, ok_wasm])
+    assert rep.passed
+    assert "PASS: demo.rt" in format_diff_report(rep)
+
+    ub_interp = RunResult(
+        "interpret",
+        "fault",
+        None,
+        "",
+        "",
+        "faulted: Overflow\n  thread 0",
+        12.0,
+        3.0,
+        seed=0,
+    )
+    rep_ub = compare_results("ub.rt", [ok_native, ub_interp, ok_wasm])
+    assert not rep_ub.passed
+    assert [d.kind for d in rep_ub.discrepancies] == ["ub_fault"]
+
+    bad_wasm = RunResult("wasm", "exit", 1, "99\n", "oops\n", "exit 1", 40.0, 8.0)
+    rep_div = compare_results("div.rt", [ok_native, bad_wasm])
+    assert not rep_div.passed
+    assert {d.kind for d in rep_div.discrepancies} == {
+        "outcome_mismatch",
+        "stdout_mismatch",
+        "stderr_mismatch",
+    }
+
+
+def test_cli_diff_detects_ub_and_o3_divergence(
+    fake_toolchain, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    base_flags = [
+        "--rattle-home",
+        str(fake_toolchain.rattle_home),
+        "--wasm-dir",
+        str(fake_toolchain.wasm_dir),
+        "--cache-dir",
+        str(fake_toolchain.cache_dir),
+    ]
+
+    ok_file = tmp_path / "ok.rt"
+    ok_file.write_text("//@stdout=sum=42\n", encoding="utf-8")
+    assert main([*base_flags, "diff", str(ok_file), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["passed"] is True
+    assert [r["backend"] for r in payload["results"]] == ["native", "interpret", "wasm"]
+
+    ub_file = tmp_path / "ub.rt"
+    ub_file.write_text(
+        "//@stdout=-2147483648\n//@interp-outcome=faulted: Overflow\n",
+        encoding="utf-8",
+    )
+    assert main(["diff", *base_flags, str(ub_file), "--json"]) == 1
+    ub_payload = json.loads(capsys.readouterr().out)
+    assert ub_payload["passed"] is False
+    assert ub_payload["discrepancies"][0]["kind"] == "ub_fault"
+
+    o3_div = tmp_path / "o3_div.rt"
+    o3_div.write_text("//@native-stdout=1\n//@native-o3-stdout=2\n", encoding="utf-8")
+    assert (
+        main([*base_flags, "diff", "--backends", "native,native-o3", str(o3_div)]) == 1
+    )
+    text = capsys.readouterr().out
+    assert "stdout_mismatch" in text
+
+
+def test_cli_rejects_args_with_interpret_and_handles_run_and_cache(
+    fake_toolchain, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    base_flags = [
+        "--rattle-home",
+        str(fake_toolchain.rattle_home),
+        "--wasm-dir",
+        str(fake_toolchain.wasm_dir),
+        "--cache-dir",
+        str(fake_toolchain.cache_dir),
+    ]
+    prog = tmp_path / "echo.rt"
+    prog.write_text("//@echo-args=1\n", encoding="utf-8")
+
+    assert main([*base_flags, "diff", str(prog), "--", "hello"]) == 2
+    assert "does not accept program arguments" in capsys.readouterr().err
+
+    assert (
+        main(
+            [*base_flags, "diff", "--backends", "native,wasm", str(prog), "--", "hello"]
+        )
+        == 0
+    )
+    assert "PASS:" in capsys.readouterr().out
+
+    assert main([*base_flags, "cache", "warm"]) == 0
+    assert "Warmed stdlib cache" in capsys.readouterr().out
+
+    assert main([*base_flags, "cache", "path"]) == 0
+    cache_path = Path(capsys.readouterr().out.strip())
+    assert cache_path.is_dir()
+
+    assert main([*base_flags, "run", "--backend", "native", str(prog), "--", "x"]) == 0
+    assert capsys.readouterr().out == "echo|x\n"
+
+
+def test_live_end_to_end_when_real_toolchain_present(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    paths = real_toolchain_paths(tmp_path)
+    if paths is None:
+        pytest.skip(
+            "RATTLE_HOME and YGG_RATTLE_WASM_DIR not set for live integration test"
+        )
+
+    base_flags = [
+        "--rattle-home",
+        str(paths.rattle_home),
+        "--wasm-dir",
+        str(paths.wasm_dir),
+        "--cache-dir",
+        str(paths.cache_dir),
+    ]
+
+    ok_rt = tmp_path / "calc.rt"
+    ok_rt.write_text(
+        "fn add(a: i32, b: i32) -> i32 { a + b }\n"
+        "#[test]\n"
+        "fn test_add() { assert_eq!(add(19, 23), 42); }\n"
+        'fn main() { println!("sum={}", add(19, 23)); }\n',
+        encoding="utf-8",
+    )
+    assert main([*base_flags, "diff", str(ok_rt), "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["passed"] is True
+    assert all(r["stdout"] == "sum=42\n" for r in report["results"])
+
+    ub_rt = tmp_path / "overflow_ub.rt"
+    ub_rt.write_text(
+        "fn add(a: i32, b: i32) -> i32 { a + b }\n"
+        'fn main() { println!("v={}", add(2147483647, 1)); }\n',
+        encoding="utf-8",
+    )
+    assert main([*base_flags, "diff", str(ub_rt), "--json"]) == 1
+    ub_report = json.loads(capsys.readouterr().out)
+    assert ub_report["passed"] is False
+    assert any(d["kind"] == "ub_fault" for d in ub_report["discrepancies"])
+
+    assert main([*base_flags, "test-list", str(ok_rt), "--json"]) == 0
+    tests = json.loads(capsys.readouterr().out)
+    assert len(tests) == 1
+    assert tests[0]["name"] == "calc::test_add"
+    assert tests[0]["should_panic"] is False
