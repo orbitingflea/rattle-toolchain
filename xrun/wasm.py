@@ -263,7 +263,7 @@ def run_wasm(
             )
 
         argv_json = json.dumps([entry.name, *args])
-        outcome_path = Path(tmp) / f"{entry.name}.outcome.json"
+        outcome_path = Path(tmp) / "outcome.json"
         run_t0 = time.monotonic()
         try:
             proc = subprocess.run(

@@ -34,7 +34,10 @@ const patiently = (act) => {
 
 function formatOutcome(end) {
   if ("status" in end) {
-    const code = Number(end.status) & 0xff;
+    if (typeof end.status !== "number" || !Number.isInteger(end.status)) {
+      throw new Error(`invalid wasm exit status: ${String(end.status)}`);
+    }
+    const code = end.status & 0xff;
     return {
       kind: code === 0 ? "ok" : "exit",
       exit_code: code,
@@ -125,12 +128,14 @@ async function runStructured() {
       try {
         return { status: exports.main() ?? 0 };
       } catch (error) {
-        if (
-          error instanceof Exit ||
-          error instanceof Abort ||
-          error instanceof RangeError
-        ) {
-          return endOf(error instanceof RangeError ? new Abort(1) : error);
+        if (error instanceof Exit || error instanceof Abort) {
+          return endOf(error);
+        }
+        if (error instanceof WebAssembly.RuntimeError) {
+          return { kind: 1, text: error.message };
+        }
+        if (error instanceof RangeError && /call stack/i.test(error.message)) {
+          return endOf(new Abort(1));
         }
         throw error;
       }

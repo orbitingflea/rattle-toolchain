@@ -329,6 +329,7 @@ export function createPool(module, { onEnd }) {
 import { Abort, Exit } from "./host.js";
 export function writeAll() {}
 globalThis.WebAssembly = {
+  RuntimeError: globalThis.WebAssembly.RuntimeError,
   Module: class {
     constructor(bytes) {
       this.directives = JSON.parse(Buffer.from(bytes).toString("utf8"));
@@ -347,6 +348,16 @@ globalThis.WebAssembly = {
           if (mode === "exit-133") throw new Exit(133);
           if (mode === "abort") throw new Abort(0, "panicked: boom");
           if (mode === "trap") throw new Abort(1, "ran out of stack");
+          if (mode === "runtime-trap") {
+            throw new WebAssembly.RuntimeError("memory access out of bounds");
+          }
+          if (mode === "stack-range-error") {
+            throw new RangeError("Maximum call stack size exceeded");
+          }
+          if (mode === "host-range-error") {
+            throw new RangeError("invalid buffer length");
+          }
+          if (mode === "nan-status") return Number.NaN;
           if (mode === "crash") throw new Error("unexpected host failure");
           return Number(d["wasm-exit"] ?? d["exit"] ?? "0");
         },
@@ -363,6 +374,8 @@ globalThis.WebAssembly = {
         ("exit-133", "exit", 133),
         ("abort", "abort", 132),
         ("trap", "trap", 133),
+        ("runtime-trap", "trap", 133),
+        ("stack-range-error", "trap", 133),
         ("threaded-exit-132", "exit", 132),
         ("threaded-abort", "abort", 132),
         ("threaded-trap", "trap", 133),
@@ -374,8 +387,13 @@ globalThis.WebAssembly = {
         assert res.kind == expected_kind, f"{mode}: {res}"
         assert res.exit_code == expected_code, f"{mode}: {res}"
 
-    crash_prog = tmp_path / "structured_crash.rt"
-    crash_prog.write_text("//@wasm-mode=crash\n", encoding="utf-8")
-    crash_res = run_wasm(fake_toolchain, resolve_crate_graph(crash_prog))
-    assert crash_res.kind == "error"
-    assert "unexpected host failure" in crash_res.detail
+    for mode, expected_err in (
+        ("crash", "unexpected host failure"),
+        ("host-range-error", "invalid buffer length"),
+        ("nan-status", "invalid wasm exit status"),
+    ):
+        err_prog = tmp_path / f"structured_{mode.replace('-', '_')}.rt"
+        err_prog.write_text(f"//@wasm-mode={mode}\n", encoding="utf-8")
+        err_res = run_wasm(fake_toolchain, resolve_crate_graph(err_prog))
+        assert err_res.kind == "error", f"{mode}: {err_res}"
+        assert expected_err in err_res.detail
