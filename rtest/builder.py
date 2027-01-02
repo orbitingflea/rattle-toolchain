@@ -17,7 +17,9 @@ from .protocol import (
     WITH_IO_HARNESS_RT,
     parse_test_list,
 )
-from .toolchain_env import ALL_LIBRARY_CRATES, STDLIB_NAMES, ToolchainEnv
+from .toolchain_env import ALL_LIBRARY_CRATES, STDLIB_DAG, STDLIB_NAMES, ToolchainEnv
+
+_STDLIB_DEPS: dict[str, tuple[str, ...]] = dict(STDLIB_DAG)
 
 
 @dataclass(frozen=True)
@@ -140,7 +142,10 @@ def _dep_iface_args(
     def add_transitive(name: str) -> None:
         if name in seen:
             return
-        for child in user_dep_graph.get(name, ()):
+        children = _STDLIB_DEPS.get(name)
+        if children is None:
+            children = user_dep_graph.get(name, ())
+        for child in children:
             add_transitive(child)
         seen.add(name)
         ordered.append(name)
