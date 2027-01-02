@@ -27,9 +27,11 @@ def test_verdict_axioms_and_parse_error(tmp_path: Path, capsys) -> None:
     }
 
     bad = tmp_path / "bad.verdict.axioms"
-    bad.write_text("unexpected format line\n", encoding="utf-8")
+    bad.write_text("SECRET_TOKEN_LINE\n", encoding="utf-8")
     assert main([str(bad)]) == 1
-    assert "verdict.parse_error" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "verdict.parse_error" in out
+    assert "SECRET_TOKEN_LINE" not in out
 
     mixed_bad = tmp_path / "mixed.verdict.axioms"
     mixed_bad.write_text(
@@ -40,11 +42,9 @@ def test_verdict_axioms_and_parse_error(tmp_path: Path, capsys) -> None:
     assert "verdict.parse_error" in capsys.readouterr().out
 
 
-def test_bazel_escapes_dynamic_args_and_missing_test(tmp_path: Path, capsys) -> None:
-    (tmp_path / "MODULE.bazel").write_text('module(name = "demo")\n', encoding="utf-8")
+def test_bazel_escapes_and_dynamic_args(tmp_path: Path) -> None:
     pkg = tmp_path / "app"
-    (pkg / "src").mkdir(parents=True)
-    (pkg / "src" / "lib.rt").write_text("#[test]\nfn smoke() {}\n", encoding="utf-8")
+    pkg.mkdir()
     (pkg / "BUILD.bazel").write_text(
         """
 load("@rattle//bazel:rules.bzl", rl = "rattle_library", rb = "rattle_binary")
@@ -56,48 +56,23 @@ rattle_join(name = "j", crate = ":c")
 """,
         encoding="utf-8",
     )
-    tests_pkg = tmp_path / "tests"
-    tests_pkg.mkdir()
-    (tests_pkg / "BUILD.bazel").write_text(
-        'rattle_test(name = "a_test", crate = "//app:a")\n',
-        encoding="utf-8",
-    )
 
     report = audit_paths((tmp_path,))
     found = {(f.rule, f.subject) for f in report.findings}
-    assert ("bazel.proved_false", "a") in found
-    assert ("bazel.unproved_module", "a:m1") in found
-    assert ("bazel.unproved_tests", "a:m1") in found
-    assert ("bazel.proved_false", "b") in found
-    assert ("bazel.logic_axiom", "Prim.Axiom.lem") in found
-    assert ("bazel.foreign_axiom", "app::ffi::sys") in found
-    assert ("bazel.foreign_deps", "c:cc_deps") in found
-    assert ("bazel.dynamic_proof_arg", "c:axioms") in found
-    assert ("bazel.rattle_join", "j") in found
-    assert ("bazel.missing_test_target", "a") not in found
-    assert ("bazel.missing_test_target", "b") not in found
-
-    nested = tmp_path / "parent"
-    (nested / "src" / "sub" / "src").mkdir(parents=True)
-    (nested / "BUILD.bazel").write_text('rattle_library(name = "parent")\n', encoding="utf-8")
-    (nested / "src" / "sub" / "BUILD.bazel").write_text(
-        'rattle_library(name = "sub")\nrattle_test(name = "sub_test", crate = ":sub")\n',
-        encoding="utf-8",
-    )
-    (nested / "src" / "sub" / "src" / "lib.rt").write_text("#[test]\nfn t() {}\n", encoding="utf-8")
-    assert audit_paths((nested,)).findings == ()
-
-    clean = tmp_path / "clean"
-    (clean / "src").mkdir(parents=True)
-    (clean / "src" / "lib.rt").write_text("#[test]\nfn t() {}\n", encoding="utf-8")
-    (clean / "BUILD.bazel").write_text('rattle_library(name = "clean")\n', encoding="utf-8")
-    assert main([str(clean)]) == 0
-    assert "bazel.missing_test_target" in capsys.readouterr().out
-    assert main(["--strict", str(clean)]) == 1
-    capsys.readouterr()
+    assert found == {
+        ("bazel.proved_false", "a"),
+        ("bazel.unproved_module", "a:m1"),
+        ("bazel.unproved_tests", "a:m1"),
+        ("bazel.proved_false", "b"),
+        ("bazel.logic_axiom", "Prim.Axiom.lem"),
+        ("bazel.foreign_axiom", "app::ffi::sys"),
+        ("bazel.foreign_deps", "c:cc_deps"),
+        ("bazel.dynamic_proof_arg", "c:axioms"),
+        ("bazel.rattle_join", "j"),
+    }
 
 
-def test_rt_and_antt_scanning_ignores_comments_and_escaped_chars(tmp_path: Path) -> None:
+def test_rt_and_antt_scanning_and_symlinks(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     ws.mkdir()
     (ws / "lib.rt").write_text(
@@ -118,6 +93,7 @@ unsafe extern "C" { safe fn real_ffi(); }
 lemma //-mul = ok
 from Prim.Axiom use Lem
 from Prim.Axiom use lem
+ref = Prim.Axiom.lem'
 axiom pub my_cheat' : Prop
 axiom foo-bar : Prop
 axiom α-zero : Prop
@@ -125,15 +101,19 @@ h = {! todo !}
 """,
         encoding="utf-8",
     )
-    ext = tmp_path / "ext"
-    ext.mkdir()
-    (ext / "Linked.antt").write_text("axiom linked-ax : Prop\n", encoding="utf-8")
-    (ext / "shared.bzl.build").write_text(
+    templates = ws / "templates"
+    templates.mkdir()
+    (templates / "shared.bzl.build").write_text(
         'rattle_library(name = "linked_crate", proved = False)\n', encoding="utf-8"
     )
-    (ws / "specs").symlink_to(ext, target_is_directory=True)
-    (ws / "BUILD.bazel").symlink_to(ext / "shared.bzl.build")
+    (ws / "BUILD.bazel").symlink_to(templates / "shared.bzl.build")
     (ws / "loop").symlink_to(ws, target_is_directory=True)
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("TOP_SECRET\n", encoding="utf-8")
+    (ws / "escape.verdict.axioms").symlink_to(outside / "secret.txt")
+    (ws / "ext_dir").symlink_to(outside, target_is_directory=True)
 
     report = audit_paths((ws,))
     found = {(f.rule, f.subject) for f in report.findings}
@@ -143,8 +123,12 @@ h = {! todo !}
         ("antt.axiom", "my_cheat'"),
         ("antt.axiom", "foo-bar"),
         ("antt.axiom", "α-zero"),
-        ("antt.axiom", "linked-ax"),
         ("antt.hole", "{!...!}"),
+        ("bazel.proved_false", "linked_crate"),
+    }
+
+    direct = audit_paths((ws / "BUILD.bazel",))
+    assert {(f.rule, f.subject) for f in direct.findings} == {
         ("bazel.proved_false", "linked_crate"),
     }
 

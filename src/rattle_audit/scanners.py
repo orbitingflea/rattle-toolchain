@@ -27,10 +27,9 @@ _RT_SCAN_RE = re.compile(
     r'|"(?:\\.|[^"\\])*"'
     r"|'(?:\\.|[^'\\])'"
     r'|\bextern\s*(?:"([^"]*)"\s*)?\{'
-    r"|#\s*\[\s*test\s*\]"
 )
 _ANTT_AXIOM_RE = re.compile(r"^\s*axiom\s+(?:pub\s+)?([^\s:({[]+)")
-_ANTT_PRIM_REF_RE = re.compile(r"\bPrim\.Axiom\.(lem|ac)\b")
+_ANTT_PRIM_REF_RE = re.compile(r"\bPrim\.Axiom\.(lem|ac)(?![A-Za-z0-9_'-])")
 _ANTT_PRIM_IMPORT_RE = re.compile(
     r"^\s*(?:from\s+Prim\.Axiom\s+use(?:\s+(.*))?|use\s+Prim\.Axiom(?:\.(\S+)|\s+as\s+\S+)?)\s*$"
 )
@@ -39,7 +38,7 @@ _PRIM_STATEMENTS = frozenset({"Lem", "Ac", "PropResizing"})
 
 @dataclass(frozen=True, slots=True)
 class Finding:
-    """One soundness escape, trust boundary, or test-coverage diagnostic."""
+    """One soundness escape or trust-boundary diagnostic."""
 
     rule: str
     severity: str
@@ -93,8 +92,9 @@ def scan_verdict_axioms(path: Path, display: str) -> list[Finding]:
                 _err("verdict.logic_axiom", display, lineno, item, f"Logic axiom `{item}`.")
             )
         else:
-            msg = f"Unrecognized verdict line: `{line}`."
-            findings.append(_err("verdict.parse_error", display, lineno, display, msg))
+            findings.append(
+                _err("verdict.parse_error", display, lineno, display, "Unrecognized verdict line.")
+            )
     return findings
 
 
@@ -105,33 +105,13 @@ def _lit(node: ast.expr) -> tuple[bool, object]:
         return (False, None)
 
 
-def _parse_crate_ref(ref: str) -> tuple[str | None, str]:
-    cleaned = ref.strip()
-    if cleaned.startswith("@//"):
-        cleaned = cleaned[1:]
-    if cleaned.startswith("//"):
-        body = cleaned[2:]
-        if ":" in body:
-            pkg, name = body.split(":", 1)
-            return (pkg, name)
-        return (body, body.rsplit("/", 1)[-1])
-    if cleaned.startswith(":"):
-        return (None, cleaned[1:])
-    if ":" in cleaned:
-        pkg, name = cleaned.split(":", 1)
-        return (pkg or None, name)
-    return (None, cleaned)
-
-
-def scan_bazel(
-    path: Path, display: str
-) -> tuple[list[Finding], list[tuple[str, int]], list[tuple[str | None, str]]]:
+def scan_bazel(path: Path, display: str) -> list[Finding]:
     """Audit direct Rattle rule calls in a Bazel BUILD file using literal AST checks."""
     try:
         tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"), filename=display)
     except SyntaxError as exc:
         msg = f"Could not parse BUILD file: {exc.msg}"
-        return ([_err("bazel.parse_error", display, exc.lineno or 1, display, msg)], [], [])
+        return [_err("bazel.parse_error", display, exc.lineno or 1, display, msg)]
 
     aliases: dict[str, str] = {}
     for stmt in tree.body:
@@ -151,9 +131,6 @@ def scan_bazel(
                     aliases[kw.arg] = kw.value.value
 
     findings: list[Finding] = []
-    crates: list[tuple[str, int]] = []
-    tested: list[tuple[str | None, str]] = []
-
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
             continue
@@ -173,12 +150,6 @@ def scan_bazel(
             findings.append(
                 _err("bazel.dynamic_proof_arg", display, node.lineno, f"{name}:**kwargs", msg)
             )
-        if rule in ("rattle_library", "rattle_binary") and ok_name and isinstance(raw_name, str):
-            crates.append((raw_name, node.lineno))
-        if rule == "rattle_test" and "crate" in kws:
-            ok_c, val_c = _lit(kws["crate"].value)
-            if ok_c and isinstance(val_c, str):
-                tested.append(_parse_crate_ref(val_c))
 
         if "proved" in kws:
             kw = kws["proved"]
@@ -237,7 +208,7 @@ def scan_bazel(
                         _err("bazel.foreign_deps", display, kws[dep].lineno, f"{name}:{dep}", msg)
                     )
 
-    return (findings, crates, tested)
+    return findings
 
 
 def _skip_nested_block(text: str, start: int, open_tok: str, close_tok: str) -> int:
@@ -254,11 +225,10 @@ def _skip_nested_block(text: str, start: int, open_tok: str, close_tok: str) -> 
     return i
 
 
-def scan_rattle_rt(path: Path, display: str) -> tuple[list[Finding], int | None]:
-    """Scan a `.rt` file for foreign `extern` blocks and `#[test]` attributes."""
+def scan_rattle_rt(path: Path, display: str) -> list[Finding]:
+    """Scan a `.rt` file for foreign `extern` blocks."""
     text = path.read_text(encoding="utf-8", errors="replace")
     findings: list[Finding] = []
-    first_test_line: int | None = None
     pos = 0
     while match := _RT_SCAN_RE.search(text, pos):
         tok = match.group(0)
@@ -273,9 +243,7 @@ def scan_rattle_rt(path: Path, display: str) -> tuple[list[Finding], int | None]
                 label = abi or "default"
                 msg = f'Foreign `extern "{label}"` block.'
                 findings.append(_err("rattle.foreign_extern", display, lineno, label, msg))
-        elif tok.startswith("#") and first_test_line is None:
-            first_test_line = text.count("\n", 0, match.start()) + 1
-    return (findings, first_test_line)
+    return findings
 
 
 def _strip_antt_comments(text: str) -> str:

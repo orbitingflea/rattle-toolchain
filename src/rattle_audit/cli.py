@@ -14,7 +14,7 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="rattle-audit",
         description=(
             "Audit Rattle BUILD, .rt, .antt, and .verdict.axioms files for soundness "
-            "escapes, declared axioms, foreign FFI, and missing rattle_test targets."
+            "escapes, declared axioms, and foreign FFI."
         ),
     )
     parser.add_argument(
@@ -46,11 +46,6 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Explicit compiler-generated `.verdict.axioms` file to audit (repeatable).",
     )
     parser.add_argument(
-        "--strict",
-        action="store_true",
-        help="Treat warnings (such as missing `rattle_test`) as failures.",
-    )
-    parser.add_argument(
         "--json",
         dest="as_json",
         action="store_true",
@@ -61,11 +56,9 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def _format_text(report: AuditReport) -> str:
     lines = [f"{f.path}:{f.line}: {f.severity} [{f.rule}]: {f.message}" for f in report.findings]
-    errors = sum(1 for f in report.findings if f.severity == "error")
-    warnings = sum(1 for f in report.findings if f.severity == "warning")
     lines.append(
         f"rattle-audit: scanned {report.scanned_files} files, "
-        f"{errors} error(s), {warnings} warning(s), {len(report.suppressed)} allowed"
+        f"{len(report.findings)} error(s), {len(report.suppressed)} allowed"
     )
     return "\n".join(lines) + "\n"
 
@@ -89,4 +82,4 @@ def main(argv: Sequence[str] | None = None) -> int:
         sys.stdout.write(json.dumps(report.to_dict(), indent=2) + "\n")
     else:
         sys.stdout.write(_format_text(report))
-    return report.exit_code(strict=args.strict)
+    return report.exit_code()
