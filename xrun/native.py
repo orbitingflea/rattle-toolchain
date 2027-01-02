@@ -372,21 +372,55 @@ def run_native(
         )
 
 
-def run_interpret(
+def run_interpret_seeds(
     paths: ToolchainPaths,
     graph: Sequence[CrateSpec],
     *,
-    seed: int = 0,
+    seeds: Sequence[int] = (0,),
     options: CrateOptions = DEFAULT_CRATE_OPTIONS,
     compile_timeout: float = 120.0,
     run_timeout: float = 30.0,
-    label: str | None = None,
-) -> RunResult:
-    """Compile graph to MIR and run Rattle's UB-checking interpreter."""
-    backend_name = label or "interpret"
+    labels: Sequence[str] | None = None,
+) -> list[RunResult]:
+    """Compile graph to MIR once and run Rattle's UB-checking interpreter across seeds."""
+    seed_list = tuple(seeds)
+    if labels is not None:
+        label_list = tuple(labels)
+        if len(label_list) != len(seed_list):
+            raise ValueError("labels length must match seeds length")
+    else:
+        label_list = tuple(
+            "interpret"
+            if len(seed_list) == 1 and seed == 0
+            else f"interpret(seed={seed})"
+            for seed in seed_list
+        )
+    if not seed_list:
+        return []
+
     entry = graph[-1]
     t0 = time.monotonic()
     deadline = t0 + compile_timeout
+
+    def _compile_failures(kind: OutcomeKind, message: str) -> list[RunResult]:
+        compile_ms = (time.monotonic() - t0) * 1000.0
+        return [
+            RunResult(
+                backend=backend_name,
+                kind=kind,
+                exit_code=None,
+                stdout="",
+                stderr=message,
+                detail=message,
+                compile_ms=compile_ms if idx == 0 else 0.0,
+                run_ms=0.0,
+                seed=seed,
+            )
+            for idx, (seed, backend_name) in enumerate(
+                zip(seed_list, label_list, strict=True)
+            )
+        ]
+
     with contextlib.ExitStack() as stack:
         try:
             stdlib = stack.enter_context(
@@ -398,17 +432,9 @@ def run_interpret(
                 )
             )
         except ToolchainError as exc:
-            return _failed_compile_result(
-                backend_name, "compile_error", str(exc), t0, seed=seed
-            )
+            return _compile_failures("compile_error", str(exc))
         except subprocess.TimeoutExpired:
-            return _failed_compile_result(
-                backend_name,
-                "timeout",
-                "stdlib MIR compilation timed out",
-                t0,
-                seed=seed,
-            )
+            return _compile_failures("timeout", "stdlib MIR compilation timed out")
 
         opt_flags = option_flags(options, include_threads=True)
         tmp = stack.enter_context(
@@ -460,94 +486,141 @@ def run_interpret(
                 )
                 user_mirs.append(mir_path)
         except CompileFailure as exc:
-            return _failed_compile_result(
-                backend_name, "compile_error", str(exc), t0, seed=seed
-            )
+            return _compile_failures("compile_error", str(exc))
         except subprocess.TimeoutExpired:
-            return _failed_compile_result(
-                backend_name, "timeout", "MIR compilation timed out", t0, seed=seed
-            )
+            return _compile_failures("timeout", "MIR compilation timed out")
 
         compile_ms = (time.monotonic() - t0) * 1000.0
-        outcome_path = stage / f"{entry.name}.outcome"
-        interp_cmd = [
-            str(paths.rattle_bin),
-            "interpret",
-            "--crate-name",
-            entry.name,
-            "--seed",
-            str(seed),
-            "--output",
-            str(outcome_path),
+        mir_args = [
+            *(str(stdlib.mirs[crate]) for crate in STDLIB_CRATES),
+            *(str(path) for path in user_mirs),
         ]
-        if options.max_type_depth is not None:
-            interp_cmd.extend(["--max-type-depth", str(options.max_type_depth)])
-        interp_cmd.extend(str(stdlib.mirs[crate]) for crate in STDLIB_CRATES)
-        interp_cmd.extend(str(path) for path in user_mirs)
 
-        run_t0 = time.monotonic()
-        try:
-            proc = subprocess.run(
-                interp_cmd,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                check=False,
-                timeout=run_timeout,
-            )
-        except subprocess.TimeoutExpired as exc:
-            return _run_timeout_result(
-                backend_name, exc, compile_ms, run_t0, run_timeout, seed=seed
-            )
+        results: list[RunResult] = []
+        for idx, (seed, backend_name) in enumerate(
+            zip(seed_list, label_list, strict=True)
+        ):
+            seed_compile_ms = compile_ms if idx == 0 else 0.0
+            outcome_path = stage / f"{entry.name}.seed-{idx}-{seed}.outcome"
+            outcome_path.unlink(missing_ok=True)
+            interp_cmd = [
+                str(paths.rattle_bin),
+                "interpret",
+                "--crate-name",
+                entry.name,
+                "--seed",
+                str(seed),
+                "--output",
+                str(outcome_path),
+            ]
+            if options.max_type_depth is not None:
+                interp_cmd.extend(["--max-type-depth", str(options.max_type_depth)])
+            interp_cmd.extend(mir_args)
 
-        run_ms = (time.monotonic() - run_t0) * 1000.0
-        out_str, out_raw = decode_output_bytes(proc.stdout)
-        err_str, err_raw = decode_output_bytes(proc.stderr)
-        if proc.returncode != 0:
-            err = err_str.strip() or f"rattle interpret exited with {proc.returncode}"
-            return RunResult(
-                backend=backend_name,
-                kind="error",
-                exit_code=proc.returncode,
-                stdout=out_str,
-                stderr=err_str,
-                detail=err,
-                compile_ms=compile_ms,
-                run_ms=run_ms,
-                seed=seed,
-                raw_stdout=out_raw,
-                raw_stderr=err_raw,
-            )
+            run_t0 = time.monotonic()
+            try:
+                proc = subprocess.run(
+                    interp_cmd,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    check=False,
+                    timeout=run_timeout,
+                )
+            except subprocess.TimeoutExpired as exc:
+                results.append(
+                    _run_timeout_result(
+                        backend_name,
+                        exc,
+                        seed_compile_ms,
+                        run_t0,
+                        run_timeout,
+                        seed=seed,
+                    )
+                )
+                continue
 
-        if not outcome_path.is_file():
-            return RunResult(
-                backend=backend_name,
-                kind="error",
-                exit_code=None,
-                stdout=out_str,
-                stderr=err_str,
-                detail="rattle interpret did not write an outcome file",
-                compile_ms=compile_ms,
-                run_ms=run_ms,
-                seed=seed,
-                raw_stdout=out_raw,
-                raw_stderr=err_raw,
-            )
+            run_ms = (time.monotonic() - run_t0) * 1000.0
+            out_str, out_raw = decode_output_bytes(proc.stdout)
+            err_str, err_raw = decode_output_bytes(proc.stderr)
+            if proc.returncode != 0:
+                err = (
+                    err_str.strip() or f"rattle interpret exited with {proc.returncode}"
+                )
+                results.append(
+                    RunResult(
+                        backend=backend_name,
+                        kind="error",
+                        exit_code=proc.returncode,
+                        stdout=out_str,
+                        stderr=err_str,
+                        detail=err,
+                        compile_ms=seed_compile_ms,
+                        run_ms=run_ms,
+                        seed=seed,
+                        raw_stdout=out_raw,
+                        raw_stderr=err_raw,
+                    )
+                )
+                continue
 
-        outcome_text = outcome_path.read_text(encoding="utf-8", errors="replace")
-        kind, code, detail = parse_interpreter_outcome(outcome_text)
-        return RunResult(
-            backend=backend_name,
-            kind=kind,
-            exit_code=code,
-            stdout=out_str,
-            stderr=err_str,
-            detail=detail,
-            compile_ms=compile_ms,
-            run_ms=run_ms,
-            seed=seed,
-            raw_stdout=out_raw,
-            raw_stderr=err_raw,
-        )
+            if not outcome_path.is_file():
+                results.append(
+                    RunResult(
+                        backend=backend_name,
+                        kind="error",
+                        exit_code=None,
+                        stdout=out_str,
+                        stderr=err_str,
+                        detail="rattle interpret did not write an outcome file",
+                        compile_ms=seed_compile_ms,
+                        run_ms=run_ms,
+                        seed=seed,
+                        raw_stdout=out_raw,
+                        raw_stderr=err_raw,
+                    )
+                )
+                continue
+
+            outcome_text = outcome_path.read_text(encoding="utf-8", errors="replace")
+            kind, code, detail = parse_interpreter_outcome(outcome_text)
+            results.append(
+                RunResult(
+                    backend=backend_name,
+                    kind=kind,
+                    exit_code=code,
+                    stdout=out_str,
+                    stderr=err_str,
+                    detail=detail,
+                    compile_ms=seed_compile_ms,
+                    run_ms=run_ms,
+                    seed=seed,
+                    raw_stdout=out_raw,
+                    raw_stderr=err_raw,
+                )
+            )
+        return results
+
+
+def run_interpret(
+    paths: ToolchainPaths,
+    graph: Sequence[CrateSpec],
+    *,
+    seed: int = 0,
+    options: CrateOptions = DEFAULT_CRATE_OPTIONS,
+    compile_timeout: float = 120.0,
+    run_timeout: float = 30.0,
+    label: str | None = None,
+) -> RunResult:
+    """Compile graph to MIR and run Rattle's UB-checking interpreter."""
+    return run_interpret_seeds(
+        paths,
+        graph,
+        seeds=(seed,),
+        options=options,
+        compile_timeout=compile_timeout,
+        run_timeout=run_timeout,
+        labels=(label or "interpret",),
+    )[0]
 
 
 def list_tests(

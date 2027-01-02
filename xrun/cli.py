@@ -24,7 +24,13 @@ from xrun.env import (
 )
 from xrun.graph import CrateOptions, parse_dep_spec, resolve_crate_graph
 from xrun.models import CompileFailure, RunResult
-from xrun.native import build_native, list_tests, run_interpret, run_native
+from xrun.native import (
+    build_native,
+    list_tests,
+    run_interpret,
+    run_interpret_seeds,
+    run_native,
+)
 from xrun.stdlib import (
     StdlibProfile,
     clean_cache,
@@ -476,23 +482,23 @@ def _cmd_diff(
                 )
             )
         elif backend == "interpret":
-            for seed in seeds:
-                label = (
-                    "interpret"
-                    if len(seeds) == 1 and seed == 0
-                    else f"interpret(seed={seed})"
+            seed_labels = [
+                "interpret"
+                if len(seeds) == 1 and seed == 0
+                else f"interpret(seed={seed})"
+                for seed in seeds
+            ]
+            results.extend(
+                run_interpret_seeds(
+                    paths,
+                    graph,
+                    seeds=seeds,
+                    options=opts,
+                    compile_timeout=args.compile_timeout,
+                    run_timeout=args.timeout,
+                    labels=seed_labels,
                 )
-                results.append(
-                    run_interpret(
-                        paths,
-                        graph,
-                        seed=seed,
-                        options=opts,
-                        compile_timeout=args.compile_timeout,
-                        run_timeout=args.timeout,
-                        label=label,
-                    )
-                )
+            )
         else:
             results.append(
                 run_wasm(
