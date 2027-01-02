@@ -5,12 +5,14 @@ on:
     paths:
       - "bin/rattle-xrun"
       - "xrun/**"
+      - "toolchain/**"
       - ".github/workflows/xrun.yml"
   push:
     branches: [main]
     paths:
       - "bin/rattle-xrun"
       - "xrun/**"
+      - "toolchain/**"
       - ".github/workflows/xrun.yml"
 
 permissions:

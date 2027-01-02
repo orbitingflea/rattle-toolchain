@@ -11,7 +11,9 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from .models import ProveError, exclusive_lock
+from toolchain.common import file_lock
+
+from .models import ProveError
 
 _BUILD_LIB_RE = re.compile(r'"//([^"]+)":\s*"(\w+)"')
 _ANTT_FOLDER_RE = re.compile(r'name\s*=\s*"([^"]+)",\s*folder\s*=\s*"([^"]+)"')
@@ -92,7 +94,7 @@ def materialize_call_table(rattle_src_root: Path, dest_dir: Path) -> Path:
     src_dir = dest_dir / "src"
 
     lock_file = dest_dir.parent / f".{dest_dir.name}.lock"
-    with exclusive_lock(lock_file):
+    with file_lock(lock_file, error_type=ProveError):
         if (
             marker.is_file()
             and marker.read_text(encoding="utf-8").strip() == lock_digest
@@ -204,7 +206,7 @@ def ensure_logic_source_tree(
     )
 
     expected_marker = f"{rattle_commit}:{_SPARSE_STAMP}"
-    with exclusive_lock(lock_file):
+    with file_lock(lock_file, error_type=ProveError):
         if (
             marker.is_file()
             and marker.read_text(encoding="utf-8").strip() == expected_marker

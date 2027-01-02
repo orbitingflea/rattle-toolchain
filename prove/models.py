@@ -2,52 +2,16 @@
 
 from __future__ import annotations
 
-import fcntl
-import os
-from collections.abc import Iterator
-from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-STDLIB_ORDER: tuple[str, ...] = (
-    "core",
-    "os",
-    "access",
-    "heap",
-    "global",
-    "alloc",
-    "std",
-)
-
-STDLIB_DEPS: dict[str, tuple[str, ...]] = {
-    "core": (),
-    "os": ("core",),
-    "access": ("core", "os"),
-    "heap": ("core", "os", "access"),
-    "global": ("core",),
-    "alloc": ("core", "global"),
-    "std": ("core", "os", "access", "heap", "global", "alloc"),
-}
+from toolchain.common import STDLIB_CRATES as STDLIB_ORDER
+from toolchain.common import STDLIB_DEPS
 
 
 class ProveError(RuntimeError):
     """Raised when proof setup, archive validation, or crate resolution fails."""
-
-
-@contextmanager
-def exclusive_lock(lock_path: Path) -> Iterator[None]:
-    """Acquire an exclusive advisory lock on `lock_path` for cache synchronization."""
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o644)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
 
 
 def expand_stdlib_deps(direct: tuple[str, ...]) -> tuple[str, ...]:

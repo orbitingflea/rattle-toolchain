@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import http.client
 import os
@@ -12,12 +11,12 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from .archive import ArchiveError, safe_extract, sha256_file
+from .common import file_lock
 from .manifest import COMPONENTS, AssetSpec, Manifest, ReleaseSpec
 
 _DOWNLOAD_CHUNK_BYTES = 1 << 20
@@ -74,20 +73,6 @@ def parse_components(raw: str | Sequence[str]) -> tuple[str, ...]:
     if "all" in tokens:
         return COMPONENTS
     return tuple(comp for comp in COMPONENTS if comp in tokens)
-
-
-@contextmanager
-def _exclusive_lock(lock_path: Path) -> Iterator[None]:
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o644)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
 
 
 def _asset_url(
@@ -233,7 +218,7 @@ def ensure_archive(
     archive_dir = root / "archives" / asset.sha256
     archive_path = archive_dir / asset.filename
 
-    with _exclusive_lock(lock_path):
+    with file_lock(lock_path, error_type=CacheError):
         if _verify_cached_archive(archive_path, asset, rehash=verify_existing):
             return archive_path
         url = _asset_url(manifest, release, asset, base_url)
@@ -277,7 +262,7 @@ def ensure_component(
     lock_path = root / "locks" / f"unpack-{release.tag}-{component}-{asset.sha256[:16]}.lock"
     comp_root = target_dir / asset.extract_root if asset.extract_root else target_dir
 
-    with _exclusive_lock(lock_path):
+    with file_lock(lock_path, error_type=CacheError):
         marker = target_dir / _VERIFIED_MARKER
         if (
             target_dir.is_dir()
