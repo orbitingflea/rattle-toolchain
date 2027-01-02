@@ -7,7 +7,7 @@ import fcntl
 import os
 import subprocess
 import time
-from collections.abc import Generator
+from collections.abc import Collection, Generator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -30,17 +30,17 @@ def file_lock(
     *,
     shared: bool = False,
     timeout: float | None = None,
-    distinct_from: tuple[int, int] | None = None,
+    distinct_from: Collection[tuple[int, int]] = (),
 ) -> Generator[tuple[int, int]]:
     """Acquire an advisory flock on lock_path, optionally bounded by timeout."""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o644)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDONLY | os.O_CLOEXEC, 0o644)
     mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
     locked = False
     try:
         st = os.fstat(fd)
         lock_id = (st.st_dev, st.st_ino)
-        if distinct_from is not None and lock_id == distinct_from:
+        if lock_id in distinct_from:
             raise ToolchainError(
                 f"Refusing to nest lock on aliased lock file: {lock_path}"
             )
@@ -62,6 +62,10 @@ def file_lock(
                             cmd=["flock", str(lock_path)], timeout=timeout
                         ) from exc
                     time.sleep(min(poll_interval, remaining))
+                    if time.monotonic() >= deadline:
+                        raise subprocess.TimeoutExpired(
+                            cmd=["flock", str(lock_path)], timeout=timeout
+                        ) from exc
                     poll_interval = min(poll_interval * 1.5, 0.05)
         locked = True
         yield lock_id

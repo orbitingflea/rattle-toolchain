@@ -23,6 +23,7 @@ StdlibProfile = Literal["dev", "o3"]
 CACHE_SCHEMA_VERSION = "v1"
 CACHE_MARKER_NAME = ".rattle-xrun-cache"
 CACHE_MARKER_CONTENT = "rattle-xrun-stdlib-cache-v1\n"
+CACHE_MARKER_BYTES = CACHE_MARKER_CONTENT.encode("utf-8")
 LIBRARY_CRATES_ARG = ",".join(STDLIB_CRATES)
 
 
@@ -316,7 +317,7 @@ def _has_valid_cache_marker(stdlib_root: Path) -> bool:
     if not stat.S_ISREG(st.st_mode):
         return False
     try:
-        return marker.read_text(encoding="utf-8") == CACHE_MARKER_CONTENT
+        return marker.read_bytes() == CACHE_MARKER_BYTES
     except OSError:
         return False
 
@@ -422,10 +423,15 @@ def use_stdlib(
     root = stdlib_root / cache_key
     locks_dir = paths.cache_dir / "locks"
     cache_lock = locks_dir / "stdlib.lock"
-    build_lock = locks_dir / "stdlib-build.lock"
+    build_lock = locks_dir / f"stdlib-{cache_key}.lock"
+    init_lock = locks_dir / "stdlib-init.lock"
 
     if not cache_lock.exists():
-        _validate_cache_root(stdlib_root)
+        try:
+            _validate_cache_root(stdlib_root)
+        except ToolchainError:
+            if not cache_lock.exists():
+                raise
 
     cache_wait = remaining_timeout(deadline, timeout, ["flock", str(cache_lock)])
     with file_lock(cache_lock, shared=True, timeout=cache_wait) as cache_lock_id:
@@ -445,8 +451,8 @@ def use_stdlib(
                 build_lock,
                 shared=False,
                 timeout=build_wait,
-                distinct_from=cache_lock_id,
-            ):
+                distinct_from=(cache_lock_id,),
+            ) as build_lock_id:
                 artifacts = _try_load_stdlib(
                     stdlib_root,
                     root,
@@ -456,7 +462,17 @@ def use_stdlib(
                     profile=profile,
                 )
                 if artifacts is None:
-                    _ensure_cache_root(stdlib_root)
+                    if not _has_valid_cache_marker(stdlib_root):
+                        init_wait = remaining_timeout(
+                            deadline, timeout, ["flock", str(init_lock)]
+                        )
+                        with file_lock(
+                            init_lock,
+                            shared=False,
+                            timeout=init_wait,
+                            distinct_from=(cache_lock_id, build_lock_id),
+                        ):
+                            _ensure_cache_root(stdlib_root)
                     interfaces, codegen_interfaces = _ensure_interfaces(
                         paths,
                         root,

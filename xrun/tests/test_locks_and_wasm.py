@@ -13,8 +13,9 @@ import pytest
 from xrun.cli import main
 from xrun.env import ToolchainError, resolve_toolchain
 from xrun.graph import CrateOptions, resolve_crate_graph
+from xrun.locks import file_lock
 from xrun.native import build_native, run_interpret, run_native
-from xrun.stdlib import clean_cache, ensure_stdlib
+from xrun.stdlib import CACHE_MARKER_NAME, clean_cache, ensure_stdlib
 from xrun.wasm import build_wasm, run_wasm, validate_wasm_request
 
 
@@ -480,9 +481,17 @@ def test_wasm_queries_node_version_once_per_diff_and_run(
 def test_resolve_toolchain_cache_dir_independent_wasm_lock_with_overridden_cli(
     fake_toolchain, tmp_path: Path
 ) -> None:
+    alt_wasm_root = tmp_path / "alt-wasm"
+    alt_cli = alt_wasm_root / "src" / "cli.ts"
+    alt_cli.parent.mkdir(parents=True)
+    alt_cli.write_text(
+        fake_toolchain.wasm_cli.read_text(encoding="utf-8"), encoding="utf-8"
+    )
+
     alt_paths = resolve_toolchain(
         rattle_home=fake_toolchain.rattle_home,
         wasm_dir=fake_toolchain.wasm_dir,
+        wasm_cli=alt_cli,
         cache_dir=tmp_path / "alt-cache",
         env={},
     )
@@ -492,6 +501,38 @@ def test_resolve_toolchain_cache_dir_independent_wasm_lock_with_overridden_cli(
     res = run_wasm(alt_paths, graph)
     assert res.kind == "ok"
     assert not (alt_paths.cache_dir / "locks").exists()
+    assert (alt_wasm_root / "build" / ".rattle-xrun.lock").is_file()
+    assert not (fake_toolchain.wasm_dir / "build" / ".rattle-xrun.lock").exists()
+
+
+def test_file_lock_works_on_readonly_lock_file_and_corrupt_marker(
+    fake_toolchain, tmp_path: Path
+) -> None:
+    lock_path = tmp_path / "shared" / ".rattle-xrun.lock"
+    lock_path.parent.mkdir(parents=True)
+    lock_path.write_bytes(b"")
+    lock_path.chmod(0o444)
+
+    with (
+        file_lock(lock_path, shared=False, timeout=1.0),
+        pytest.raises(subprocess.TimeoutExpired),
+        file_lock(lock_path, shared=False, timeout=0.05),
+    ):
+        pass
+
+    corrupt_dir = fake_toolchain.cache_dir / "stdlib"
+    corrupt_dir.mkdir(parents=True)
+    (corrupt_dir / CACHE_MARKER_NAME).write_bytes(b"\xff\xfeinvalid")
+    prog = tmp_path / "corrupt.rt"
+    prog.write_text("//@stdout=ok\n", encoding="utf-8")
+    graph = resolve_crate_graph(prog)
+
+    res_native = run_native(fake_toolchain, graph)
+    assert res_native.kind == "compile_error"
+    assert CACHE_MARKER_NAME in res_native.detail
+
+    with pytest.raises(ToolchainError, match=CACHE_MARKER_NAME):
+        clean_cache(fake_toolchain)
 
 
 def test_wasm_compile_timeout_deducts_lock_wait_time(
@@ -515,11 +556,11 @@ const ready = {str(ready_file)!r};
 const second = {str(second_started)!r};
 if (!existsSync(ready)) {{
   writeFileSync(ready, "1", "utf8");
-  const end = Date.now() + 450;
+  const end = Date.now() + 600;
   while (Date.now() < end) {{}}
 }} else {{
   writeFileSync(second, "1", "utf8");
-  const end = Date.now() + 1800;
+  const end = Date.now() + 2000;
   while (Date.now() < end) {{}}
 }}
 mkdirSync(dirname(output), {{ recursive: true }});
@@ -565,7 +606,7 @@ writeFileSync(output, JSON.stringify({{ stdout: "ok" }}), "utf8");
             build_wasm(fake_toolchain, graph, tmp_path / "second.wasm", timeout=0.9)
         elapsed = time.monotonic() - t0
         assert second_started.is_file(), "second build did not start after lock release"
-        assert elapsed < 1.5
+        assert elapsed < 1.25
     finally:
         holder.communicate(timeout=15)
 
