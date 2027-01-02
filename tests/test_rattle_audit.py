@@ -47,7 +47,7 @@ def test_bazel_escapes_dynamic_args_and_missing_test(tmp_path: Path, capsys) -> 
         """
 load("@rattle//bazel:rules.bzl", rl = "rattle_library", rb = "rattle_binary")
 
-rl(name = "a", proved = False, unproved = ["m1"])
+rl(name = "a", proved = False, unproved = ["m1"], unproved_tests = ["m1"])
 rl(name = "b", proved = 0, axioms = ["Prim.Axiom.lem", "app::ffi::sys"])
 rb(name = "c", cc_deps = [], axioms = dynamic_axioms())
 rattle_join(name = "j", crate = ":c")
@@ -65,6 +65,7 @@ rattle_join(name = "j", crate = ":c")
     found = {(f.rule, f.subject) for f in report.findings}
     assert ("bazel.proved_false", "a") in found
     assert ("bazel.unproved_module", "a:m1") in found
+    assert ("bazel.unproved_tests", "a:m1") in found
     assert ("bazel.proved_false", "b") in found
     assert ("bazel.logic_axiom", "Prim.Axiom.lem") in found
     assert ("bazel.foreign_axiom", "app::ffi::sys") in found
@@ -95,7 +96,9 @@ rattle_join(name = "j", crate = ":c")
 
 
 def test_rt_and_antt_scanning_ignores_comments_and_escaped_chars(tmp_path: Path) -> None:
-    (tmp_path / "lib.rt").write_text(
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "lib.rt").write_text(
         """
 // extern "C" { fn in_line_comment(); }
 /* /* nested */ extern "C" { fn in_block_comment(); } */
@@ -106,7 +109,7 @@ unsafe extern "C" { safe fn real_ffi(); }
 """,
         encoding="utf-8",
     )
-    (tmp_path / "Proof.antt").write_text(
+    (ws / "Proof.antt").write_text(
         """
 -- axiom commented {- must not start a block comment
 {- {- nested -} axiom block_commented -}
@@ -114,18 +117,33 @@ lemma //-mul = ok
 from Prim.Axiom use Lem
 from Prim.Axiom use lem
 axiom pub my_cheat' : Prop
+axiom foo-bar : Prop
+axiom α-zero : Prop
 h = {! todo !}
 """,
         encoding="utf-8",
     )
+    ext = tmp_path / "ext"
+    ext.mkdir()
+    (ext / "Linked.antt").write_text("axiom linked-ax : Prop\n", encoding="utf-8")
+    (ext / "shared.bzl.build").write_text(
+        'rattle_library(name = "linked_crate", proved = False)\n', encoding="utf-8"
+    )
+    (ws / "specs").symlink_to(ext, target_is_directory=True)
+    (ws / "BUILD.bazel").symlink_to(ext / "shared.bzl.build")
+    (ws / "loop").symlink_to(ws, target_is_directory=True)
 
-    report = audit_paths((tmp_path,))
+    report = audit_paths((ws,))
     found = {(f.rule, f.subject) for f in report.findings}
     assert found == {
         ("rattle.foreign_extern", "C"),
         ("antt.prim_axiom", "Prim.Axiom"),
         ("antt.axiom", "my_cheat'"),
+        ("antt.axiom", "foo-bar"),
+        ("antt.axiom", "α-zero"),
+        ("antt.axiom", "linked-ax"),
         ("antt.hole", "{!...!}"),
+        ("bazel.proved_false", "linked_crate"),
     }
 
 

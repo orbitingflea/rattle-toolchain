@@ -127,24 +127,31 @@ def _collect_files(paths: tuple[Path, ...], exclude: tuple[str, ...]) -> list[tu
                 files.append((root, shared_base or root.parent))
         elif root.is_dir():
             base = shared_base or root
+            root_st = root.stat()
+            visited_dirs: set[tuple[int, int]] = {(root_st.st_dev, root_st.st_ino)}
             for dirpath, dirnames, filenames in os.walk(
-                root, followlinks=False, onerror=_raise_walk_error
+                root, followlinks=True, onerror=_raise_walk_error
             ):
                 cur = Path(dirpath)
                 rel = cur.relative_to(root)
-                dirnames[:] = [
-                    d
-                    for d in sorted(dirnames)
-                    if not any(
+                kept_dirs: list[str] = []
+                for d in sorted(dirnames):
+                    if any(
                         fnmatchcase(d, p) or fnmatchcase((rel / d).as_posix(), p) for p in exclude
-                    )
-                ]
+                    ):
+                        continue
+                    dst = (cur / d).stat()
+                    key = (dst.st_dev, dst.st_ino)
+                    if key not in visited_dirs:
+                        visited_dirs.add(key)
+                        kept_dirs.append(d)
+                dirnames[:] = kept_dirs
                 for fname in sorted(filenames):
                     if fname == "BUILD" and (cur / "BUILD.bazel").is_file():
                         continue
                     fpath = cur / fname
                     rel_p = fname if str(rel) == "." else (rel / fname).as_posix()
-                    if fpath.is_symlink() or not _is_scannable(fpath):
+                    if not _is_scannable(fpath) or not fpath.is_file():
                         continue
                     if any(fnmatchcase(fname, p) or fnmatchcase(rel_p, p) for p in exclude):
                         continue

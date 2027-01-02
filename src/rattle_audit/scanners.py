@@ -29,7 +29,7 @@ _RT_SCAN_RE = re.compile(
     r'|\bextern\s*(?:"([^"]*)"\s*)?\{'
     r"|#\s*\[\s*test\s*\]"
 )
-_ANTT_AXIOM_RE = re.compile(r"^\s*axiom\s+(?:pub\s+)?([A-Za-z_][A-Za-z0-9_']*)(?![A-Za-z0-9_'])")
+_ANTT_AXIOM_RE = re.compile(r"^\s*axiom\s+(?:pub\s+)?([^\s:({[]+)")
 _ANTT_PRIM_REF_RE = re.compile(r"\bPrim\.Axiom\.(lem|ac)\b")
 _ANTT_PRIM_IMPORT_RE = re.compile(
     r"^\s*(?:from\s+Prim\.Axiom\s+use(?:\s+(.*))?|use\s+Prim\.Axiom(?:\.(\S+)|\s+as\s+\S+)?)\s*$"
@@ -74,7 +74,10 @@ def scan_verdict_axioms(path: Path, display: str) -> list[Finding]:
     lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     for lineno, raw_line in enumerate(lines, 1):
         line = raw_line.strip()
-        if not line or line.startswith("#") or _VERDICT_HEADER_RE.match(line):
+        if not line or line.startswith("#"):
+            continue
+        if _VERDICT_HEADER_RE.match(line):
+            saw_entry = False
             continue
         if raw_line[0].isspace() and saw_entry:
             continue
@@ -189,7 +192,10 @@ def scan_bazel(
                     _err("bazel.dynamic_proof_arg", display, kw.lineno, f"{name}:proved", msg)
                 )
 
-        for attr in ("unproved", "unproved_tests"):
+        for attr, rule_id in (
+            ("unproved", "bazel.unproved_module"),
+            ("unproved_tests", "bazel.unproved_tests"),
+        ):
             if attr not in kws:
                 continue
             kw = kws[attr]
@@ -199,9 +205,7 @@ def scan_bazel(
             if ok and isinstance(val, list) and all(isinstance(x, str) for x in val):
                 for item in val:
                     msg = f"Target `{name}` excludes `{item}` via `{attr}`."
-                    findings.append(
-                        _err("bazel.unproved_module", display, kw.lineno, f"{name}:{item}", msg)
-                    )
+                    findings.append(_err(rule_id, display, kw.lineno, f"{name}:{item}", msg))
             else:
                 msg = f"Target `{name}` has non-literal `{attr}`."
                 findings.append(
