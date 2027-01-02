@@ -34,11 +34,17 @@ _RT_EXTERN_RE = re.compile(
     r'|\bextern\s*(?:"([^"]*)"\s*)?\{'
 )
 _ANTT_AXIOM_RE = re.compile(r"^\s*axiom\s+(?:pub\s+)?([^\s:({[]+)")
-_ANTT_PRIM_REF_RE = re.compile(r"\bPrim\.Axiom\.(lem|ac)(?![\w'-])")
-_ANTT_PRIM_IMPORT_RE = re.compile(
-    r"^\s*(?:pub\s+)?(?:from\s+Prim\.Axiom\s+use(?:\s+(.*))?"
-    r"|use\s+Prim\.Axiom(?:\.(\S+)|\s+as\s+\S+)?)\s*$"
+_ANTT_PRIM_REF_RE = re.compile(r"\bPrim\.Axiom\.([^\s:({[\])},;\"`]+)")
+_ANTT_PRIM_FROM_RE = re.compile(
+    r"^\s*(?:pub\s+)?from\s+Prim\.Axiom(?:\s+(use)(?:\s+(.*))?)?\s*$"
 )
+_ANTT_PRIM_USE_RE = re.compile(
+    r"^\s*(?:pub\s+)?use\s+Prim\.Axiom(?:\.(.*)|\s+as\s+\S+)?\s*$"
+)
+_ANTT_USE_CONT_RE = re.compile(r"^use(?:\s+(.*))?$")
+_ANTT_AS_CONT_RE = re.compile(r"^as(?:\s|$)")
+_ANTT_AS_END_RE = re.compile(r"(?:^|\s)as$")
+_ANTT_AS_SPLIT_RE = re.compile(r"\s+as\s+")
 _PRIM_STATEMENTS = frozenset({"Lem", "Ac", "PropResizing"})
 
 
@@ -322,7 +328,22 @@ def _strip_antt_comments(text: str) -> str:
     out: list[str] = []
     i, n, depth = 0, len(text), 0
     while i < n:
-        if depth == 0 and text.startswith("--", i):
+        if depth == 0 and text[i] == '"':
+            out.append('"')
+            i += 1
+            while i < n:
+                ch = text[i]
+                if ch == "\\" and i + 1 < n:
+                    out.append(text[i : i + 2])
+                    i += 2
+                elif ch == '"':
+                    out.append('"')
+                    i += 1
+                    break
+                else:
+                    out.append(ch)
+                    i += 1
+        elif depth == 0 and text.startswith("--", i):
             end = text.find("\n", i)
             if end == -1:
                 break
@@ -345,11 +366,81 @@ def _strip_antt_comments(text: str) -> str:
     return "".join(out)
 
 
+def _next_nonblank_index(lines: list[str], start: int) -> int | None:
+    idx = start
+    while idx < len(lines) and not lines[idx].strip():
+        idx += 1
+    return idx if idx < len(lines) else None
+
+
+def _prim_import_tail_is_safe(lines: list[str], start_idx: int, raw_tail: str) -> bool:
+    idx = start_idx
+    tail = raw_tail.strip()
+    if not tail:
+        next_idx = _next_nonblank_index(lines, idx + 1)
+        if next_idx is None:
+            return False
+        idx = next_idx
+        tail = lines[idx].strip()
+
+    if "{" in tail:
+        if not tail.startswith("{"):
+            return False
+        parts = [tail]
+        while "}" not in parts[-1]:
+            idx += 1
+            if idx >= len(lines):
+                return False
+            parts.append(lines[idx].strip())
+        combined = " ".join(parts)
+        inner, after = combined[1:].split("}", 1)
+        if after.strip() or "{" in inner:
+            return False
+        items = [part.strip() for part in inner.split(",")]
+        if items and not items[-1]:
+            items.pop()
+    else:
+        parts = [tail]
+        while True:
+            cur = parts[-1]
+            next_idx = _next_nonblank_index(lines, idx + 1)
+            if cur.endswith(",") or _ANTT_AS_END_RE.search(cur):
+                if next_idx is None:
+                    return False
+                idx = next_idx
+                parts.append(lines[idx].strip())
+            elif next_idx is not None and (
+                lines[next_idx].lstrip().startswith(",")
+                or _ANTT_AS_CONT_RE.match(lines[next_idx].lstrip())
+            ):
+                idx = next_idx
+                parts.append(lines[idx].strip())
+            else:
+                break
+        combined = " ".join(parts)
+        if "{" in combined or "}" in combined:
+            return False
+        items = [part.strip() for part in combined.split(",")]
+
+    if not items or any(not item for item in items):
+        return False
+    for item in items:
+        split_parts = _ANTT_AS_SPLIT_RE.split(item, maxsplit=1)
+        name = split_parts[0].strip()
+        if name not in _PRIM_STATEMENTS:
+            return False
+        if len(split_parts) == 2 and len(split_parts[1].split()) != 1:
+            return False
+    return True
+
+
 def scan_antt(path: Path, display: str) -> list[Finding]:
     """Scan an `.antt` file for `axiom`, `Prim.Axiom`, and `{!` holes."""
     stripped = _strip_antt_comments(path.read_text(encoding="utf-8", errors="replace"))
+    lines = stripped.splitlines()
     findings: list[Finding] = []
-    for lineno, code in enumerate(stripped.splitlines(), 1):
+    for idx, code in enumerate(lines):
+        lineno = idx + 1
         if m := _ANTT_AXIOM_RE.match(code):
             name = m.group(1)
             findings.append(
@@ -361,21 +452,39 @@ def scan_antt(path: Path, display: str) -> list[Finding]:
                     f"AnTT declares axiom `{name}`.",
                 )
             )
-        if m := _ANTT_PRIM_IMPORT_RE.match(code):
-            tail = (m.group(1) or m.group(2) or "").strip(" {}")
-            names = [
-                part.split(" as ", 1)[0].strip()
-                for part in tail.split(",")
-                if part.strip()
-            ]
-            if not names or any(n not in _PRIM_STATEMENTS for n in names):
+        if m := _ANTT_PRIM_FROM_RE.match(code):
+            if m.group(1) is not None:
+                is_safe = _prim_import_tail_is_safe(lines, idx, m.group(2) or "")
+            else:
+                next_idx = _next_nonblank_index(lines, idx + 1)
+                cont = (
+                    _ANTT_USE_CONT_RE.match(lines[next_idx].strip())
+                    if next_idx is not None
+                    else None
+                )
+                is_safe = (
+                    cont is not None
+                    and next_idx is not None
+                    and _prim_import_tail_is_safe(lines, next_idx, cont.group(1) or "")
+                )
+            if not is_safe:
+                msg = "Imports classical axiom from `Prim.Axiom`."
+                findings.append(
+                    _err("antt.prim_axiom", display, lineno, "Prim.Axiom", msg)
+                )
+        elif m := _ANTT_PRIM_USE_RE.match(code):
+            tail = m.group(1)
+            if tail is None or not _prim_import_tail_is_safe(lines, idx, tail):
                 msg = "Imports classical axiom from `Prim.Axiom`."
                 findings.append(
                     _err("antt.prim_axiom", display, lineno, "Prim.Axiom", msg)
                 )
         else:
             for m_ref in _ANTT_PRIM_REF_RE.finditer(code):
-                sym = f"Prim.Axiom.{m_ref.group(1)}"
+                member = m_ref.group(1)
+                if member in _PRIM_STATEMENTS:
+                    continue
+                sym = f"Prim.Axiom.{member}"
                 findings.append(
                     _err(
                         "antt.prim_axiom",

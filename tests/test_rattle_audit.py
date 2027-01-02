@@ -131,6 +131,8 @@ h = {! todo !}
     assert found == {
         ("rattle.foreign_extern", "C"),
         ("antt.prim_axiom", "Prim.Axiom"),
+        ("antt.prim_axiom", "Prim.Axiom.lem'"),
+        ("antt.prim_axiom", "Prim.Axiom.lemα"),
         ("antt.axiom", "my_cheat'"),
         ("antt.axiom", "foo-bar"),
         ("antt.axiom", "α-zero"),
@@ -215,3 +217,82 @@ def test_allowlist_stale_allows_and_error_exits(tmp_path: Path, capsys) -> None:
     assert "Unsupported file type" in capsys.readouterr().err
     assert main([str(tmp_path / "missing")]) == 2
     assert "does not exist" in capsys.readouterr().err
+
+
+def test_antt_multiline_imports_quoted_delimiters_and_qualified_refs(
+    tmp_path: Path,
+) -> None:
+    safe = tmp_path / "Safe.antt"
+    safe.write_text(
+        """
+from Prim.Axiom use {
+  Lem,
+  Ac,
+}
+from Prim.Axiom use Lem,
+  PropResizing as PR
+use Prim.Axiom.Lem as L
+def ok = (Prim.Axiom.Lem, {Prim.Axiom.Ac}, Prim.Axiom.PropResizing)
+def esc = "trailing \\\\" {- real block comment
+axiom commented_out : Prop
+h = {! commented_out !}
+-}
+""",
+        encoding="utf-8",
+    )
+    assert audit_paths((safe,)).findings == ()
+
+    multiline_plain = tmp_path / "MultiPlain.antt"
+    multiline_plain.write_text("from Prim.Axiom use Lem,\n  lem\n", encoding="utf-8")
+    assert [(f.rule, f.subject) for f in audit_paths((multiline_plain,)).findings] == [
+        ("antt.prim_axiom", "Prim.Axiom")
+    ]
+
+    multiline_braced = tmp_path / "MultiBraced.antt"
+    multiline_braced.write_text(
+        "from Prim.Axiom use { Lem,\n  lem }\n", encoding="utf-8"
+    )
+    assert [(f.rule, f.subject) for f in audit_paths((multiline_braced,)).findings] == [
+        ("antt.prim_axiom", "Prim.Axiom")
+    ]
+
+    multiline_split = tmp_path / "MultiSplit.antt"
+    multiline_split.write_text(
+        "from Prim.Axiom\n  use lem\nfrom Prim.Axiom use Lem\n  , ac\n",
+        encoding="utf-8",
+    )
+    assert [(f.rule, f.subject) for f in audit_paths((multiline_split,)).findings] == [
+        ("antt.prim_axiom", "Prim.Axiom"),
+        ("antt.prim_axiom", "Prim.Axiom"),
+    ]
+
+    unclosed = tmp_path / "Unclosed.antt"
+    unclosed.write_text("from Prim.Axiom use { Lem,\n", encoding="utf-8")
+    assert [(f.rule, f.subject) for f in audit_paths((unclosed,)).findings] == [
+        ("antt.prim_axiom", "Prim.Axiom")
+    ]
+
+    quoted = tmp_path / "Quoted.antt"
+    quoted.write_text(
+        'def tag = "{-"\n'
+        'def esc = "a\\"{-"\n'
+        'def line = "--" ; h1 = {! hole1 !}\n'
+        "axiom cheat : Prop\n"
+        "h2 = {! todo !}\n",
+        encoding="utf-8",
+    )
+    assert {(f.rule, f.subject) for f in audit_paths((quoted,)).findings} == {
+        ("antt.hole", "{!...!}"),
+        ("antt.axiom", "cheat"),
+    }
+    assert sum(1 for f in audit_paths((quoted,)).findings if f.rule == "antt.hole") == 2
+
+    qualified = tmp_path / "Qualified.antt"
+    qualified.write_text(
+        "x = Prim.Axiom.prop_resizing\ny = Prim.Axiom.Lem'\n",
+        encoding="utf-8",
+    )
+    assert [(f.rule, f.subject) for f in audit_paths((qualified,)).findings] == [
+        ("antt.prim_axiom", "Prim.Axiom.prop_resizing"),
+        ("antt.prim_axiom", "Prim.Axiom.Lem'"),
+    ]
