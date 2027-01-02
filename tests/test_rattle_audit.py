@@ -29,7 +29,7 @@ def test_verdict_axioms_and_parse_error(tmp_path: Path, capsys) -> None:
 
     mixed_bad = tmp_path / "mixed.verdict.axioms"
     mixed_bad.write_text(
-        "axiom app::ffi::run, of the symbol `run`\naxiom malformed, bad tail\n",
+        "axiom app::ffi::run, of the symbol `run`\nunrecognized extra line\n",
         encoding="utf-8",
     )
     assert main(["--allow", "verdict.foreign_axiom:app::ffi::run", str(mixed_bad)]) == 1
@@ -69,8 +69,18 @@ rattle_join(name = "j", crate = ":c")
     assert ("bazel.foreign_deps", "c:cc_deps") in found
     assert ("bazel.dynamic_proof_arg", "c:axioms") in found
     assert ("bazel.rattle_join", "j") in found
-    assert ("bazel.missing_test_target", "b") in found
     assert ("bazel.missing_test_target", "a") not in found
+    assert ("bazel.missing_test_target", "b") not in found
+
+    nested = tmp_path / "parent"
+    (nested / "src" / "sub" / "src").mkdir(parents=True)
+    (nested / "BUILD.bazel").write_text('rattle_library(name = "parent")\n', encoding="utf-8")
+    (nested / "src" / "sub" / "BUILD.bazel").write_text(
+        'rattle_library(name = "sub")\nrattle_test(name = "sub_test", crate = ":sub")\n',
+        encoding="utf-8",
+    )
+    (nested / "src" / "sub" / "src" / "lib.rt").write_text("#[test]\nfn t() {}\n", encoding="utf-8")
+    assert audit_paths((nested,)).findings == ()
 
     clean = tmp_path / "clean"
     (clean / "src").mkdir(parents=True)
@@ -96,12 +106,12 @@ unsafe extern "C" { safe fn real_ffi(); }
     )
     (tmp_path / "Proof.antt").write_text(
         """
--- axiom commented
+-- axiom commented {- must not start a block comment
 {- {- nested -} axiom block_commented -}
 lemma //-mul = ok
 from Prim.Axiom use Lem
 from Prim.Axiom use lem
-axiom pub my_cheat : Prop
+axiom pub my_cheat' : Prop
 h = {! todo !}
 """,
         encoding="utf-8",
@@ -112,7 +122,7 @@ h = {! todo !}
     assert found == {
         ("rattle.foreign_extern", "C"),
         ("antt.prim_axiom", "Prim.Axiom"),
-        ("antt.axiom", "my_cheat"),
+        ("antt.axiom", "my_cheat'"),
         ("antt.hole", "{!...!}"),
     }
 

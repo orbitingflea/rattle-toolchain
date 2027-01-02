@@ -29,7 +29,7 @@ _RT_SCAN_RE = re.compile(
     r'|\bextern\s*(?:"([^"]*)"\s*)?\{'
     r"|#\s*\[\s*test\s*\]"
 )
-_ANTT_AXIOM_RE = re.compile(r"^\s*axiom\s+(?:pub\s+)?([A-Za-z_][A-Za-z0-9_']*)\b")
+_ANTT_AXIOM_RE = re.compile(r"^\s*axiom\s+(?:pub\s+)?([A-Za-z_][A-Za-z0-9_']*)(?![A-Za-z0-9_'])")
 _ANTT_PRIM_REF_RE = re.compile(r"\bPrim\.Axiom\.(lem|ac)\b")
 _ANTT_PRIM_IMPORT_RE = re.compile(
     r"^\s*(?:from\s+Prim\.Axiom\s+use(?:\s+(.*))?|use\s+Prim\.Axiom(?:\.(\S+)|\s+as\s+\S+)?)\s*$"
@@ -70,7 +70,6 @@ def _err(rule: str, path: str, line: int, subject: str, msg: str) -> Finding:
 def scan_verdict_axioms(path: Path, display: str) -> list[Finding]:
     """Parse a compiler-generated `.verdict.axioms` file."""
     findings: list[Finding] = []
-    unrecognized: tuple[int, str] | None = None
     lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     for lineno, raw_line in enumerate(lines, 1):
         line = raw_line.strip()
@@ -85,15 +84,9 @@ def scan_verdict_axioms(path: Path, display: str) -> list[Finding]:
             findings.append(
                 _err("verdict.logic_axiom", display, lineno, item, f"Logic axiom `{item}`.")
             )
-        elif line.startswith("axiom "):
-            msg = f"Unrecognized verdict axiom line: `{line}`."
+        else:
+            msg = f"Unrecognized verdict line: `{line}`."
             findings.append(_err("verdict.parse_error", display, lineno, display, msg))
-        elif unrecognized is None:
-            unrecognized = (lineno, line)
-    if not findings and unrecognized is not None:
-        lineno, bad = unrecognized
-        msg = f"Unrecognized verdict line: `{bad}`."
-        findings.append(_err("verdict.parse_error", display, lineno, display, msg))
     return findings
 
 
@@ -276,11 +269,17 @@ def scan_rattle_rt(path: Path, display: str) -> tuple[list[Finding], int | None]
     return (findings, first_test_line)
 
 
-def _strip_antt_blocks(text: str) -> str:
+def _strip_antt_comments(text: str) -> str:
     out: list[str] = []
     i, n, depth = 0, len(text), 0
     while i < n:
-        if text.startswith("{-", i):
+        if depth == 0 and text.startswith("--", i):
+            end = text.find("\n", i)
+            if end == -1:
+                break
+            out.append("\n")
+            i = end + 1
+        elif text.startswith("{-", i):
             depth += 1
             out.append("  ")
             i += 2
@@ -299,10 +298,9 @@ def _strip_antt_blocks(text: str) -> str:
 
 def scan_antt(path: Path, display: str) -> list[Finding]:
     """Scan an `.antt` file for `axiom` declarations, `Prim.Axiom` imports, and `{!` holes."""
-    stripped = _strip_antt_blocks(path.read_text(encoding="utf-8", errors="replace"))
+    stripped = _strip_antt_comments(path.read_text(encoding="utf-8", errors="replace"))
     findings: list[Finding] = []
-    for lineno, raw_line in enumerate(stripped.splitlines(), 1):
-        code = raw_line.split("--", 1)[0]
+    for lineno, code in enumerate(stripped.splitlines(), 1):
         if m := _ANTT_AXIOM_RE.match(code):
             name = m.group(1)
             findings.append(

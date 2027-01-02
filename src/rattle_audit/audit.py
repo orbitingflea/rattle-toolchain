@@ -140,6 +140,8 @@ def _collect_files(paths: tuple[Path, ...], exclude: tuple[str, ...]) -> list[tu
                     )
                 ]
                 for fname in sorted(filenames):
+                    if fname == "BUILD" and (cur / "BUILD.bazel").is_file():
+                        continue
                     fpath = cur / fname
                     rel_p = fname if str(rel) == "." else (rel / fname).as_posix()
                     if fpath.is_symlink() or not _is_scannable(fpath):
@@ -201,31 +203,37 @@ def audit_paths(
             target_pkg = pkg_dir if ref_pkg is None else (ws_root / ref_pkg).resolve()
             tested_by_pkg.setdefault(target_pkg, set()).add(ref_name)
 
+    tests_by_pkg: dict[Path, list[tuple[str, int]]] = {}
+    for rt_path, info in sorted(rt_tests.items()):
+        cur = rt_path.parent
+        while cur not in bazel_by_pkg and cur.parent != cur:
+            cur = cur.parent
+        if cur in bazel_by_pkg and (cur / "src") in rt_path.parents:
+            tests_by_pkg.setdefault(cur, []).append(info)
+
     for pkg_dir, (build_display, _, crates, _) in sorted(bazel_by_pkg.items()):
-        src_dir = pkg_dir / "src"
-        pkg_tests = [
-            info for rt_path, info in sorted(rt_tests.items()) if src_dir in rt_path.parents
-        ]
+        pkg_tests = tests_by_pkg.get(pkg_dir)
         if not crates or not pkg_tests:
             continue
-        sample_path, sample_line = pkg_tests[0]
         tested_names = tested_by_pkg.get(pkg_dir, set())
-        for crate_name, crate_line in crates:
-            if crate_name not in tested_names:
-                msg = (
-                    f"Target `{crate_name}` has `#[test]` in "
-                    f"`{sample_path}:{sample_line}` but no `rattle_test`."
-                )
-                raw_findings.append(
-                    Finding(
-                        "bazel.missing_test_target",
-                        "warning",
-                        build_display,
-                        crate_line,
-                        crate_name,
-                        msg,
-                    )
-                )
+        if any(name in tested_names for name, _ in crates):
+            continue
+        sample_path, sample_line = pkg_tests[0]
+        crate_name, crate_line = crates[0]
+        msg = (
+            f"Target `{crate_name}` has `#[test]` in "
+            f"`{sample_path}:{sample_line}` but no `rattle_test`."
+        )
+        raw_findings.append(
+            Finding(
+                "bazel.missing_test_target",
+                "warning",
+                build_display,
+                crate_line,
+                crate_name,
+                msg,
+            )
+        )
 
     matched: set[int] = set()
     active: list[Finding] = []
