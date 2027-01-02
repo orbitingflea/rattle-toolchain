@@ -45,9 +45,9 @@ def _is_printed_blank(run: str) -> bool:
     if len(run) <= 1 or not run.startswith("?"):
         return False
     body = run[1:]
-    if body.isdigit():
+    if body.isascii() and body.isdigit():
         return True
-    return body.startswith("\u2113") and len(body) > 1 and body[1:].isdigit()
+    return body.startswith("\u2113") and len(body) > 1 and body[1:].isascii() and body[1:].isdigit()
 
 
 def lex_antt(source: str) -> list[AnttToken]:
@@ -145,7 +145,13 @@ def lex_antt(source: str) -> list[AnttToken]:
                 break
             j += 1
 
-        if j < n and source[j] == "." and j + 1 < n and _is_run_char(source[j + 1]):
+        if (
+            j < n
+            and source[j] == "."
+            and j + 1 < n
+            and _is_run_char(source[j + 1])
+            and not source[i:j].startswith("?")
+        ):
             k = j
             while k < n and source[k] == "." and k + 1 < n and _is_run_char(source[k + 1]):
                 k += 1

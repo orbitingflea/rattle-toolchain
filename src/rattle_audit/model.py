@@ -57,6 +57,15 @@ class Finding:
         return data
 
 
+def _match_subject(value: str, pattern: str) -> bool:
+    if pattern == "*" or value == pattern:
+        return True
+    if "*" not in pattern:
+        return False
+    escaped = pattern.replace("[", "[[]").replace("?", "[?]")
+    return fnmatchcase(value, escaped)
+
+
 @dataclass(frozen=True, slots=True)
 class AllowRule:
     """Allowlist entry suppressing matching soundness or trust-boundary findings."""
@@ -69,7 +78,7 @@ class AllowRule:
     def matches(self, finding: Finding) -> bool:
         return (
             fnmatchcase(finding.rule, self.rule)
-            and fnmatchcase(finding.subject, self.subject)
+            and _match_subject(finding.subject, self.subject)
             and fnmatchcase(finding.path, self.path)
         )
 

@@ -31,6 +31,24 @@ def test_rattle_lex_handles_strings_raw_strings_chars_lifetimes_and_raw_idents()
     assert lifetimes == ["'a"]
 
 
+def test_rattle_lex_escaped_backslash_and_quote_chars_do_not_hide_ffi() -> None:
+    src = r"""
+    pub fn esc(c: char, b: u8) -> bool {
+        match (c, b) {
+            ('\\', b'\\') | ('\'', b'\'') | ('"', _) => true,
+            _ => false,
+        }
+    }
+    unsafe extern "C" {
+        safe fn system(x: i32) -> i32;
+    }
+    """
+    tokens = lex_rattle(src)
+    idents = [t.text for t in tokens if t.kind == RattleTokKind.IDENT]
+    assert "extern" in idents
+    assert "system" in idents
+
+
 def test_antt_lex_comments_escaped_names_and_holes() -> None:
     src = """
     -- axiom fake_line : ⊥
@@ -44,6 +62,9 @@ def test_antt_lex_comments_escaped_names_and_holes() -> None:
     h3 = {! hu u !}
     h4 = ?12
     h5 = ?ℓ3
+    h6 = ?x.fst
+    h7 = ?.snd
+    h8 = ?²
     """
     tokens = lex_antt(src)
     words = [t.text for t in tokens if t.kind == AnttTokKind.WORD]
@@ -64,6 +85,9 @@ def test_antt_lex_comments_escaped_names_and_holes() -> None:
         (AnttTokKind.HOLE, "?"),
         (AnttTokKind.NAMED_HOLE, "?rest"),
         (AnttTokKind.HOLE_OPEN, "{!"),
+        (AnttTokKind.NAMED_HOLE, "?x"),
+        (AnttTokKind.HOLE, "?"),
+        (AnttTokKind.NAMED_HOLE, "?²"),
     ]
 
     qnames = [t.text for t in tokens if t.kind == AnttTokKind.QNAME]

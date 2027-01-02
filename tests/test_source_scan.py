@@ -66,6 +66,23 @@ pub fn missing_contract(x: u64) -> u64 {
     x
 }
 
+pub fn read_io() -> io::Result<u8> {
+    Ok(1)
+}
+
+pub extern "C" fn exported_uncontracted(x: u64) -> u64 {
+    x
+}
+
+#[never_panics]
+asm fn private_asm(x: u64) -> u64 {
+    x
+}
+
+pub fn after_asm(x: u64) -> u64 {
+    x
+}
+
 impl State {
     pub fn uncontracted_method(&self) -> u64 {
         0
@@ -84,8 +101,23 @@ mod tests {
     )
     res = scan_rattle_file(rt, "pkg/src/lib.rt", check_contracts=True)
     uncontracted = [f.subject for f in res.findings if f.rule == "rattle.uncontracted_pub_fn"]
-    assert uncontracted == ["missing_contract", "uncontracted_method"]
+    assert uncontracted == [
+        "missing_contract",
+        "read_io",
+        "exported_uncontracted",
+        "after_asm",
+        "uncontracted_method",
+    ]
     assert res.first_test_loc is not None
+
+
+def test_antt_scan_clean_file_reports_no_findings(tmp_path: Path) -> None:
+    antt = tmp_path / "Clean.antt"
+    antt.write_text(
+        "from RattleGenerated.Prelude use Bool, refl, true, ◌≡◌\npub ok : true ≡ true\nok = refl\n",
+        encoding="utf-8",
+    )
+    assert scan_antt_file(antt, "pkg/lemmas/Clean.antt") == ()
 
 
 def test_antt_scan_axioms_prim_axiom_and_holes(tmp_path: Path) -> None:
@@ -93,8 +125,8 @@ def test_antt_scan_axioms_prim_axiom_and_holes(tmp_path: Path) -> None:
     antt.write_text(
         """
 -- axiom comment_only : ⊥
-from Prim.Axiom use lem, ac as choice
-use Prim.Axiom.{resize}
+from Prim.Axiom use Lem, Ac, lem, ac as choice
+use Prim.Axiom.{PropResizing, resize}
 
 axiom pub custom_cheat : ⊥
 
@@ -142,3 +174,9 @@ def test_verdict_axioms_scan_parses_foreign_and_logic_sections(tmp_path: Path) -
         ("verdict.logic_axiom", "Prim.Axiom.lem"),
         ("verdict.logic_axiom", "Prim.Axiom.ac"),
     ]
+
+    bad_verdict = tmp_path / "corrupt.verdict.axioms"
+    bad_verdict.write_text("unexpected garbage output\n", encoding="utf-8")
+    bad_findings = scan_verdict_axioms_file(bad_verdict, "corrupt.verdict.axioms")
+    assert len(bad_findings) == 1
+    assert bad_findings[0].rule == "verdict.parse_error"

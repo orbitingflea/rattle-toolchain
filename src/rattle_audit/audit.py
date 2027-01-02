@@ -12,6 +12,17 @@ from rattle_audit.model import AllowRule, AuditConfig, AuditReport, Category, Fi
 from rattle_audit.rattle_scan import scan_rattle_file
 
 _BUILD_FILENAMES = frozenset({"BUILD", "BUILD.bazel"})
+_CONFIG_KEYS = frozenset(
+    {
+        "allow",
+        "exclude",
+        "check_contracts",
+        "check_unsafe_blocks",
+        "strict",
+        "fail_on_stale_allow",
+    }
+)
+_ALLOW_KEYS = frozenset({"rule", "subject", "path", "reason"})
 
 
 def parse_allow_spec(spec: str) -> AllowRule:
@@ -36,6 +47,10 @@ def load_config(path: Path) -> AuditConfig:
     if not isinstance(data, dict):
         raise ValueError(f"Config file {path} must be a TOML table.")
 
+    unknown_top = sorted(set(data) - _CONFIG_KEYS)
+    if unknown_top:
+        raise ValueError(f"Unknown config key(s) in {path}: {', '.join(unknown_top)}")
+
     defaults = AuditConfig()
     allow_entries = data.get("allow", [])
     if not isinstance(allow_entries, list):
@@ -44,6 +59,9 @@ def load_config(path: Path) -> AuditConfig:
     for entry in allow_entries:
         if not isinstance(entry, dict) or not isinstance(entry.get("rule"), str):
             raise ValueError("Each `[[allow]]` entry must define a string `rule`.")
+        unknown_allow = sorted(set(entry) - _ALLOW_KEYS)
+        if unknown_allow:
+            raise ValueError(f"Unknown `[[allow]]` key(s) in {path}: {', '.join(unknown_allow)}")
         subject = entry.get("subject", "*")
         path_glob = entry.get("path", "*")
         reason = entry.get("reason", "")
@@ -59,7 +77,7 @@ def load_config(path: Path) -> AuditConfig:
     if exclude_raw is None:
         exclude = defaults.exclude
     elif isinstance(exclude_raw, list) and all(isinstance(x, str) for x in exclude_raw):
-        exclude = tuple(exclude_raw)
+        exclude = (*defaults.exclude, *exclude_raw)
     else:
         raise ValueError("`exclude` must be a list of glob strings.")
 
@@ -94,13 +112,21 @@ def _is_scannable_file(path: Path) -> bool:
     name = path.name
     return (
         name in _BUILD_FILENAMES
+        or name.endswith(".bzl")
         or name.endswith(".rt")
+        or name.endswith(".rs")
         or name.endswith(".antt")
         or name.endswith(".verdict.axioms")
     )
 
 
-def _resolve_display_base(resolved_roots: tuple[Path, ...]) -> Path | None:
+def _resolve_display_base(
+    resolved_roots: tuple[Path, ...], anchor_root: Path | None
+) -> Path | None:
+    if anchor_root is not None:
+        resolved_anchor = anchor_root.resolve()
+        if all(r == resolved_anchor or resolved_anchor in r.parents for r in resolved_roots):
+            return resolved_anchor
     if len(resolved_roots) <= 1:
         return None
     base_dirs = [r if r.is_dir() else r.parent for r in resolved_roots]
@@ -113,15 +139,28 @@ def _resolve_display_base(resolved_roots: tuple[Path, ...]) -> Path | None:
     return common
 
 
-def _collect_files(roots: tuple[Path, ...], exclude: tuple[str, ...]) -> list[tuple[Path, Path]]:
+def _raise_walk_error(err: OSError) -> None:
+    raise err
+
+
+def _collect_files(
+    roots: tuple[Path, ...],
+    exclude: tuple[str, ...],
+    anchor_root: Path | None = None,
+) -> list[tuple[Path, Path]]:
     resolved_roots = tuple(raw.resolve() for raw in roots)
-    shared_base = _resolve_display_base(resolved_roots)
+    shared_base = _resolve_display_base(resolved_roots, anchor_root)
     collected: list[tuple[Path, Path]] = []
     seen: set[Path] = set()
 
     for raw_root, root in zip(roots, resolved_roots, strict=True):
         if root.is_file():
-            if root not in seen and _is_scannable_file(root):
+            if not _is_scannable_file(root):
+                raise ValueError(
+                    f"Unsupported file type `{raw_root}`; expected .rt, .rs, .antt, "
+                    "BUILD/BUILD.bazel, .bzl, or .verdict.axioms."
+                )
+            if root not in seen:
                 seen.add(root)
                 collected.append((root, shared_base or root.parent))
             continue
@@ -130,7 +169,9 @@ def _collect_files(roots: tuple[Path, ...], exclude: tuple[str, ...]) -> list[tu
             raise FileNotFoundError(f"Path does not exist: {raw_root}")
 
         display_root = shared_base or root
-        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        for dirpath, dirnames, filenames in os.walk(
+            root, followlinks=False, onerror=_raise_walk_error
+        ):
             current_dir = Path(dirpath)
             rel_dir = current_dir.relative_to(root)
             kept_dirs: list[str] = []
@@ -155,13 +196,34 @@ def _collect_files(roots: tuple[Path, ...], exclude: tuple[str, ...]) -> list[tu
     return collected
 
 
+def _workspace_root_for(pkg_dir: Path, scan_root: Path) -> Path:
+    cur = pkg_dir
+    while True:
+        if (
+            (cur / "MODULE.bazel").is_file()
+            or (cur / "WORKSPACE").is_file()
+            or (cur / "WORKSPACE.bazel").is_file()
+        ):
+            return cur
+        if cur == scan_root or cur.parent == cur:
+            return scan_root
+        cur = cur.parent
+
+
 def _check_missing_tests(
-    bazel_by_pkg: dict[Path, tuple[str, BazelScanResult]],
+    bazel_by_pkg: dict[Path, tuple[str, Path, BazelScanResult]],
     tests_by_src_file: dict[Path, tuple[str, int, int]],
 ) -> list[Finding]:
+    tested_by_pkg: dict[Path, set[str]] = {}
+    for pkg_dir, (_, scan_root, result) in bazel_by_pkg.items():
+        ws_root = _workspace_root_for(pkg_dir, scan_root)
+        for ref in result.tested_crates:
+            target_pkg = pkg_dir if ref.package is None else (ws_root / ref.package).resolve()
+            tested_by_pkg.setdefault(target_pkg, set()).add(ref.name)
+
     findings: list[Finding] = []
-    for pkg_dir, (build_display, result) in sorted(bazel_by_pkg.items()):
-        if not result.crates or result.tested_crates:
+    for pkg_dir, (build_display, _, result) in sorted(bazel_by_pkg.items()):
+        if not result.crates:
             continue
         src_dir = pkg_dir / "src"
         matching_tests: list[tuple[str, int, int]] = []
@@ -174,8 +236,11 @@ def _check_missing_tests(
         if not matching_tests:
             continue
 
+        tested_names = tested_by_pkg.get(pkg_dir, set())
         sample_path, sample_line, _ = matching_tests[0]
         for crate in result.crates:
+            if crate.name in tested_names:
+                continue
             findings.append(
                 Finding(
                     rule="bazel.missing_test_target",
@@ -195,13 +260,18 @@ def _check_missing_tests(
     return findings
 
 
-def audit_paths(paths: tuple[Path, ...], config: AuditConfig | None = None) -> AuditReport:
+def audit_paths(
+    paths: tuple[Path, ...],
+    config: AuditConfig | None = None,
+    *,
+    anchor_root: Path | None = None,
+) -> AuditReport:
     """Audit Rattle, AnTT, Bazel, and verdict axiom files under the given paths."""
     cfg = config or AuditConfig()
-    files = _collect_files(paths, cfg.exclude)
+    files = _collect_files(paths, cfg.exclude, anchor_root=anchor_root)
 
     raw_findings: list[Finding] = []
-    bazel_by_pkg: dict[Path, tuple[str, BazelScanResult]] = {}
+    bazel_by_pkg: dict[Path, tuple[str, Path, BazelScanResult]] = {}
     tests_by_src_file: dict[Path, tuple[str, int, int]] = {}
     scanned_paths: set[Path] = set()
 
@@ -209,11 +279,12 @@ def audit_paths(paths: tuple[Path, ...], config: AuditConfig | None = None) -> A
         scanned_paths.add(fpath)
         display = _display_path(fpath, base_root)
         name = fpath.name
-        if name in _BUILD_FILENAMES:
+        if name in _BUILD_FILENAMES or name.endswith(".bzl"):
             bazel_res = scan_bazel_file(fpath, display)
             raw_findings.extend(bazel_res.findings)
-            bazel_by_pkg[fpath.parent] = (display, bazel_res)
-        elif name.endswith(".rt"):
+            if name in _BUILD_FILENAMES:
+                bazel_by_pkg[fpath.parent] = (display, base_root, bazel_res)
+        elif name.endswith(".rt") or name.endswith(".rs"):
             rt_res = scan_rattle_file(
                 fpath,
                 display,
@@ -247,14 +318,14 @@ def audit_paths(paths: tuple[Path, ...], config: AuditConfig | None = None) -> A
     suppressed: list[Finding] = []
 
     for finding in raw_findings:
-        matched_idx: int | None = None
+        first_match: int | None = None
         for idx, rule in enumerate(cfg.allow):
             if rule.matches(finding):
-                matched_idx = idx
                 matched_allows.add(idx)
-                break
-        if matched_idx is not None:
-            suppressed.append(replace(finding, allowed_by=cfg.allow[matched_idx].label()))
+                if first_match is None:
+                    first_match = idx
+        if first_match is not None:
+            suppressed.append(replace(finding, allowed_by=cfg.allow[first_match].label()))
         else:
             active.append(finding)
 

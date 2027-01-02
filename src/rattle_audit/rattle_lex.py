@@ -73,11 +73,8 @@ def _scan_quoted(source: str, i: int, quote: str) -> int:
 def _scan_char_or_lifetime(source: str, i: int) -> tuple[int, RattleTokKind]:
     n = len(source)
     if i + 1 < n and source[i + 1] == "\\":
-        j = i + 2
+        j = min(i + 3, n)
         while j < n and source[j] != "'" and source[j] != "\n":
-            if source[j] == "\\":
-                j += 2
-                continue
             j += 1
         if j < n and source[j] == "'":
             return (j + 1, RattleTokKind.CHAR)

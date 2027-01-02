@@ -154,7 +154,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             fail_on_stale_allow=False if args.no_fail_on_stale_allow else cfg.fail_on_stale_allow,
             verdict_axioms_paths=tuple(args.verdict_axioms),
         )
-        report = audit_paths(target_paths, cfg)
+        anchor = config_path.parent if config_path is not None else None
+        report = audit_paths(target_paths, cfg, anchor_root=anchor)
     except (OSError, ValueError) as exc:
         print(f"rattle-audit: error: {exc}", file=sys.stderr)
         return 2

@@ -121,6 +121,20 @@ def _fn_has_contract(tokens: list[RattleToken], fn_idx: int) -> bool:
             and tok.kind == RattleTokKind.IDENT
             and tok.text in ("requires", "ensures", "invariant", "io")
         ):
+            if tok.text == "io":
+                prev_is_sep = (
+                    i > 0
+                    and tokens[i - 1].kind == RattleTokKind.PUNCT
+                    and tokens[i - 1].text == "::"
+                )
+                next_is_sep = (
+                    i + 1 < n
+                    and tokens[i + 1].kind == RattleTokKind.PUNCT
+                    and tokens[i + 1].text == "::"
+                )
+                if prev_is_sep or next_is_sep:
+                    i += 1
+                    continue
             return True
         i += 1
     return False
@@ -277,6 +291,7 @@ def scan_rattle_file(
                     snippet=_line_snippet(lines, tok.line),
                 )
             )
+            pending_never_panics = False
             i += 2
             continue
 
@@ -320,18 +335,16 @@ def scan_rattle_file(
             j = i + 1
             if j < n and tokens[j].kind == RattleTokKind.PUNCT and tokens[j].text == "(":
                 j = _skip_balanced(tokens, j, "(", ")")
-            while (
-                j < n
-                and tokens[j].kind == RattleTokKind.IDENT
-                and tokens[j].text
-                in (
-                    "const",
-                    "async",
-                    "unsafe",
-                    "asm",
-                )
-            ):
-                j += 1
+            while j < n and tokens[j].kind == RattleTokKind.IDENT:
+                if tokens[j].text in ("const", "async", "unsafe", "safe", "asm"):
+                    j += 1
+                    continue
+                if tokens[j].text == "extern":
+                    j += 1
+                    if j < n and tokens[j].kind == RattleTokKind.STRING:
+                        j += 1
+                    continue
+                break
             if j < n and tokens[j].kind == RattleTokKind.IDENT and tokens[j].text == "fn":
                 name_tok = tokens[j + 1] if j + 1 < n else None
                 if (

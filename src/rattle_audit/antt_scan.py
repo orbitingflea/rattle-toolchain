@@ -8,6 +8,10 @@ from rattle_audit.model import Category, Finding, Severity
 
 _VERDICT_FOREIGN_RE = re.compile(r"^axiom\s+(\S+),\s+of the symbol\s+`([^`]+)`$")
 _VERDICT_LOGIC_HEADING = "this verdict is conditional: its proofs may use these axioms"
+_VERDICT_FOREIGN_HEADING = (
+    "this verdict is conditional: the program's MIR keeps `main`'s contract if these axioms hold"
+)
+_PRIM_AXIOM_STATEMENTS = frozenset({"Lem", "Ac", "PropResizing", "Lem\u2192PropResizing"})
 
 
 def _line_snippet(lines: list[str], line: int) -> str:
@@ -112,6 +116,8 @@ def scan_antt_file(path: Path, display_path: str) -> tuple[Finding, ...]:
                 imported, next_i = _collect_use_names(tokens, i + 1, tok.text, braced=False)
                 if imported:
                     for full_name, sym_tok in imported:
+                        if sym_tok.text in _PRIM_AXIOM_STATEMENTS:
+                            continue
                         findings.append(
                             Finding(
                                 rule="antt.prim_axiom",
@@ -137,6 +143,8 @@ def scan_antt_file(path: Path, display_path: str) -> tuple[Finding, ...]:
                 imported, next_i = _collect_use_names(tokens, i + 2, tok.text, braced=True)
                 if imported:
                     for full_name, sym_tok in imported:
+                        if sym_tok.text in _PRIM_AXIOM_STATEMENTS:
+                            continue
                         findings.append(
                             Finding(
                                 rule="antt.prim_axiom",
@@ -152,6 +160,9 @@ def scan_antt_file(path: Path, display_path: str) -> tuple[Finding, ...]:
                         )
                     i = next_i
                     continue
+            if tok.text.rsplit(".", 1)[-1] in _PRIM_AXIOM_STATEMENTS:
+                i += 1
+                continue
             findings.append(
                 Finding(
                     rule="antt.prim_axiom",
@@ -245,5 +256,28 @@ def scan_verdict_axioms_file(path: Path, display_path: str) -> tuple[Finding, ..
                 )
             )
             expect_logic_entry = False
+
+    if (
+        not findings
+        and source.strip()
+        and _VERDICT_FOREIGN_HEADING not in source
+        and _VERDICT_LOGIC_HEADING not in source
+    ):
+        findings.append(
+            Finding(
+                rule="verdict.parse_error",
+                severity=Severity.WARNING,
+                category=Category.CONFIG,
+                path=display_path,
+                line=1,
+                col=1,
+                subject=display_path,
+                message=(
+                    "Non-empty `.verdict.axioms` file did not match any expected "
+                    "Rattle verdict format."
+                ),
+                snippet=_line_snippet(lines, 1),
+            )
+        )
 
     return tuple(findings)

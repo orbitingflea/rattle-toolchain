@@ -145,3 +145,78 @@ def test_load_config_validation(tmp_path: Path) -> None:
         assert "strict" in str(exc)
     else:
         raise AssertionError("Expected ValueError for non-boolean strict option")
+
+    typo = tmp_path / "typo.toml"
+    typo.write_text('[[allow]]\nrule = "antt.axiom"\nsubjct = "cheat"\n', encoding="utf-8")
+    try:
+        load_config(typo)
+    except ValueError as exc:
+        assert "subjct" in str(exc)
+    else:
+        raise AssertionError("Expected ValueError for unknown [[allow]] key")
+
+
+def test_scans_rs_modules_bzl_macros_and_rejects_unsupported_explicit_file(
+    tmp_path: Path, capsys
+) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "sys.rs").write_text(
+        'unsafe extern "C" {\n    pub safe fn system(x: i32) -> i32;\n}\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "defs.bzl").write_text(
+        "def wrap(name):\n    rattle_library(name = name, proved = False)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "README.md").write_text("# readme\n", encoding="utf-8")
+
+    exit_ws = main(["--json", str(tmp_path)])
+    payload = json.loads(capsys.readouterr().out)
+    assert exit_ws == 1
+    rules = {(f["rule"], f["path"]) for f in payload["findings"]}
+    assert ("rattle.foreign_extern", "src/sys.rs") in rules
+    assert ("bazel.proved_false", "defs.bzl") in rules
+
+    exit_bad = main([str(tmp_path / "README.md")])
+    err = capsys.readouterr().err
+    assert exit_bad == 2
+    assert "Unsupported file type" in err
+
+
+def test_overlapping_allows_and_literal_question_mark_subject(tmp_path: Path, capsys) -> None:
+    (tmp_path / "Proof.antt").write_text("h1 = ?rest\nh2 = xrest\n", encoding="utf-8")
+    exit_code = main(
+        [
+            "--allow",
+            "antt.*",
+            "--allow",
+            "antt.hole:?rest",
+            "--json",
+            str(tmp_path),
+        ]
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert exit_code == 0
+    assert payload["summary"]["stale_allows"] == 0
+    assert payload["summary"]["suppressed"] == 1
+
+
+def test_per_crate_missing_test_and_cross_package_rattle_test(tmp_path: Path) -> None:
+    (tmp_path / "MODULE.bazel").write_text('module(name = "demo")\n', encoding="utf-8")
+    pkg = tmp_path / "lib"
+    (pkg / "src").mkdir(parents=True)
+    (pkg / "src" / "lib.rt").write_text("#[test]\nfn t() {}\n", encoding="utf-8")
+    (pkg / "BUILD.bazel").write_text(
+        'rattle_library(name = "a")\nrattle_library(name = "b")\n',
+        encoding="utf-8",
+    )
+    tests_pkg = tmp_path / "tests"
+    tests_pkg.mkdir()
+    (tests_pkg / "BUILD.bazel").write_text(
+        'rattle_test(name = "a_test", crate = "//lib:a")\n',
+        encoding="utf-8",
+    )
+
+    report = audit_paths((tmp_path,), AuditConfig())
+    missing = [f.subject for f in report.findings if f.rule == "bazel.missing_test_target"]
+    assert missing == ["b"]
