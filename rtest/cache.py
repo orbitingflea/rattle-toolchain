@@ -328,8 +328,23 @@ def ensure_stdlib_artifacts(env: ToolchainEnv, *, tier: CacheTier) -> StdlibArti
 
 
 def clean_build_cache(cache_dir: Path) -> bool:
-    """Remove the cached standard library build directory if it exists."""
-    if not cache_dir.exists():
+    """Remove cached standard library artifact entries under `stdlib/`, preserving locks and unrelated files."""
+    stdlib_dir = cache_dir / "stdlib"
+    if not stdlib_dir.is_dir():
         return False
-    shutil.rmtree(cache_dir)
-    return True
+    removed = False
+    for entry in sorted(stdlib_dir.iterdir(), key=lambda p: p.name):
+        lock_path = cache_dir / "locks" / f"stdlib-{entry.name}.lock"
+        with _exclusive_lock(lock_path):
+            if entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry)
+                removed = True
+            elif entry.exists() or entry.is_symlink():
+                entry.unlink()
+                removed = True
+    try:
+        stdlib_dir.rmdir()
+        removed = True
+    except OSError:
+        pass
+    return removed

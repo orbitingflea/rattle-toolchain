@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
+import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from .models import SuiteReport, TestResult
+
+_XML_INVALID_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def _xml_safe(text: str) -> str:
+    return _XML_INVALID_CHARS_RE.sub("", text)
 
 
 def _label(result: TestResult) -> str:
@@ -112,16 +119,16 @@ def build_junit_xml(report: SuiteReport) -> str:
             fail_el = ET.SubElement(
                 case_el,
                 "failure",
-                attrib={"message": item.reason},
+                attrib={"message": _xml_safe(item.reason)},
             )
             if detail_parts:
-                fail_el.text = "\n\n".join(detail_parts)
+                fail_el.text = _xml_safe("\n\n".join(detail_parts))
         if item.stdout:
             out_el = ET.SubElement(case_el, "system-out")
-            out_el.text = item.stdout
+            out_el.text = _xml_safe(item.stdout)
         if item.stderr:
             err_el = ET.SubElement(case_el, "system-err")
-            err_el.text = item.stderr
+            err_el.text = _xml_safe(item.stderr)
 
     ET.indent(root, space="  ")
     return (

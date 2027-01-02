@@ -226,8 +226,9 @@ def _run_interpret_case_seeds(
             suite.work_dir
             / "interp"
             / case.test_id
-            / f"{active_harness}-seed-{seed}.outcome"
+            / f"{active_harness}-run-{idx}-seed-{seed}.outcome"
         )
+        outcome_path.unlink(missing_ok=True)
         rc, stdout_bytes, stderr_bytes, timed_out = _run_subprocess(
             [
                 str(env.rattle_bin),
@@ -252,6 +253,7 @@ def _run_interpret_case_seeds(
         if (
             idx == 0
             and not timed_out
+            and rc == 0
             and active_harness == "plain"
             and suite.has_io_tests
             and outcome_text.splitlines()[:1] == [f"returned {NO_SUCH_TEST_EXIT_CODE}"]
@@ -266,8 +268,9 @@ def _run_interpret_case_seeds(
                 suite.work_dir
                 / "interp"
                 / case.test_id
-                / f"{active_harness}-seed-{seed}.outcome"
+                / f"{active_harness}-run-{idx}-seed-{seed}.outcome"
             )
+            outcome_path.unlink(missing_ok=True)
             rc, stdout_bytes, stderr_bytes, timed_out = _run_subprocess(
                 [
                     str(env.rattle_bin),
@@ -289,7 +292,7 @@ def _run_interpret_case_seeds(
                 else ""
             )
 
-        if not timed_out and rc != 0 and not outcome_text:
+        if not timed_out and rc != 0:
             status: str = "failed"
             reason = f"rattle interpret exited {rc}"
         else:
@@ -376,6 +379,8 @@ def execute_test_suite(
                     )
                     futures[fut] = case
                 for fut in as_completed(futures):
+                    if fut.cancelled():
+                        continue
                     case = futures[fut]
                     case_results = fut.result()
                     executed_by_id[case.test_id] = case_results
@@ -398,6 +403,8 @@ def execute_test_suite(
                     pool.submit(_worker, case): case for case in to_run
                 }
                 for fut in as_completed(proc_futures):
+                    if fut.cancelled():
+                        continue
                     case = proc_futures[fut]
                     res = fut.result()
                     if res is not None:

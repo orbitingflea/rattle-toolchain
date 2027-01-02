@@ -75,6 +75,8 @@ jobs:
 
       - name: Run live multi-backend test suite
         run: |
-          eval "$(./bin/rattle-toolchain env --components compiler,wasm --format sh)"
+          env_exports="$(./bin/rattle-toolchain env --components compiler,wasm --format sh)"
+          eval "$env_exports"
+          test -n "${RATTLE_HOME:-}" && test -n "${YGG_RATTLE_WASM_DIR:-}"
           export RATTLE_TEST_CACHE="$RUNNER_TEMP/rattle-test-cache"
           pytest -v rtest/tests/test_live_toolchain.py

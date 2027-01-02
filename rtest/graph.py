@@ -10,7 +10,15 @@ from .models import CrateSpec, RTestError
 from .toolchain_env import STDLIB_NAMES
 
 _CRATE_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_RESERVED_HARNESS_NAMES = frozenset({"rtest_plain_harness", "rtest_io_harness"})
+_RESERVED_HARNESS_NAMES = frozenset(
+    {
+        "rtest_plain_harness",
+        "rtest_io_harness",
+        "rtest_interp_plain",
+        "rtest_interp_io",
+        "ygg_runtime",
+    }
+)
 
 
 def validate_crate_name(name: str) -> str:

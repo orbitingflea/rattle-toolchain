@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 import tempfile
@@ -314,7 +315,8 @@ def _cmd_list(args: argparse.Namespace) -> int:
         ignored_only=args.ignored_only,
         include_ignored=args.include_ignored,
     )
-    selected = tuple(c for c in suite.cases if c in to_run or c in skipped_ignored)
+    selected_ids = {c.test_id for c in to_run} | {c.test_id for c in skipped_ignored}
+    selected = tuple(c for c in suite.cases if c.test_id in selected_ids)
     if args.json:
         payload = {
             "crate_name": target.name,
@@ -343,8 +345,8 @@ def _cmd_list(args: argparse.Namespace) -> int:
 def _cmd_run(args: argparse.Namespace) -> int:
     if args.jobs < 1:
         raise RTestError("--jobs must be at least 1")
-    if args.timeout <= 0:
-        raise RTestError("--timeout must be positive")
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        raise RTestError("--timeout must be a finite positive number")
     backend: BackendName = args.backend
     if args.seeds is not None and backend != "interpret":
         raise RTestError("--seeds is only supported with --backend interpret")

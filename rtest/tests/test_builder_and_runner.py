@@ -169,6 +169,10 @@ def test_resolve_crate_entry_and_deps(tmp_path: Path) -> None:
     with pytest.raises(RTestError):
         resolve_crate_entry(lib_rt, crate_name="std")
     with pytest.raises(RTestError):
+        resolve_crate_entry(lib_rt, crate_name="ygg_runtime")
+    with pytest.raises(RTestError):
+        resolve_crate_entry(lib_rt, crate_name="rtest_interp_plain")
+    with pytest.raises(RTestError):
         resolve_crate_entry(lib_rt, crate_name="bad-name")
 
 
@@ -256,7 +260,7 @@ def test_reporting_text_and_junit() -> None:
                 duration_s=0.012,
                 harness="plain",
                 seed=0,
-                stdout="hi\n",
+                stdout="hi\x00\x1b[31m!\n",
             ),
             TestResult(
                 case=TestCase("2", "demo::ub", "pass"),
@@ -382,6 +386,42 @@ def test_cli_end_to_end_with_fake_toolchain(
 
     rc = main(
         [
+            "run",
+            str(crate_dir),
+            "--rattle-home",
+            str(rattle_home),
+            "--build-cache-dir",
+            str(build_cache),
+            "--jobs",
+            "1",
+            "--fail-fast",
+            "--json",
+        ]
+    )
+    assert rc == 1
+    ff_payload = json.loads(capsys.readouterr().out)
+    assert ff_payload["ok"] is False
+    assert ff_payload["summary"]["failed"] == 1
+
+    rc = main(
+        [
+            "run",
+            str(crate_dir),
+            "--rattle-home",
+            str(rattle_home),
+            "--build-cache-dir",
+            str(build_cache),
+            "--timeout",
+            "nan",
+        ]
+    )
+    assert rc == 1
+    assert "finite positive" in capsys.readouterr().err
+
+    unrelated = build_cache / "keep-me.txt"
+    unrelated.write_text("do not delete\n", encoding="utf-8")
+    rc = main(
+        [
             "cache",
             "clean",
             "--build-cache-dir",
@@ -389,4 +429,5 @@ def test_cli_end_to_end_with_fake_toolchain(
         ]
     )
     assert rc == 0
-    assert not build_cache.exists()
+    assert not (build_cache / "stdlib").exists()
+    assert unrelated.is_file()
