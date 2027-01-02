@@ -10,8 +10,10 @@ def test_verdict_axioms_and_parse_error(tmp_path: Path, capsys) -> None:
     verdict.write_text(
         "Foreign axioms:\n"
         "axiom app::ffi::run, of the symbol `run`\n"
+        "    fn run() -> i32\n"
         "Logic axioms:\n"
-        "axiom Prim.Axiom.lem, in antt itself\n",
+        "axiom Prim.Axiom.lem, in antt itself\n"
+        '    axiom "Prim.Axiom.lem" {ℓ} : "Prim.Axiom.Lem" {ℓ}\n',
         encoding="utf-8",
     )
     exit_code = main(["--json", str(verdict)])

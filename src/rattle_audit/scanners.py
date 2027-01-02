@@ -70,16 +70,21 @@ def _err(rule: str, path: str, line: int, subject: str, msg: str) -> Finding:
 def scan_verdict_axioms(path: Path, display: str) -> list[Finding]:
     """Parse a compiler-generated `.verdict.axioms` file."""
     findings: list[Finding] = []
+    saw_entry = False
     lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     for lineno, raw_line in enumerate(lines, 1):
         line = raw_line.strip()
         if not line or line.startswith("#") or _VERDICT_HEADER_RE.match(line):
             continue
+        if raw_line[0].isspace() and saw_entry:
+            continue
         if m := _VERDICT_FOREIGN_RE.match(line):
+            saw_entry = True
             item, sym = m.group(1), m.group(2)
             msg = f"Foreign axiom `{item}` (`{sym}`)."
             findings.append(_err("verdict.foreign_axiom", display, lineno, item, msg))
         elif m := _VERDICT_LOGIC_RE.match(line):
+            saw_entry = True
             item = m.group(1)
             findings.append(
                 _err("verdict.logic_axiom", display, lineno, item, f"Logic axiom `{item}`.")
